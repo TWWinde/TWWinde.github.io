@@ -32,6 +32,7 @@ redirect_from:
   </div>
 
 <ul class="news-list">
+  <li><span class="news-date">Dec. 2026</span><span>Three papers accepted at <a href="https://iclr.cc/">ICLR 2027</a>: <a href="https://twwinde.github.io/reseed-project-page/"><span class="news-highlight">ReSeed</span></a>, <a href="https://wangdongdong.wang/publication/golden-path/"><span class="news-highlight">The Golden Path Hypothesis</span></a>, and <a href="https://arxiv.org/abs/2606.28932"><span class="news-highlight">DLR</span></a>.</span></li>
   <li><span class="news-date">Jan. 2026</span><span>Our paper <span class="news-highlight">GRAIL: Post-hoc Compensation by Linear Reconstruction for Compressed Networks</span> was accepted at <a href="https://cpal.cc/">CPAL'26</a>.</span></li>
   <li><span class="news-date">Sep. 2025</span><span>I started my Ph.D. at TU Graz, Austria.</span></li>
 </ul>
