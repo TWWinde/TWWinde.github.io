@@ -15,7 +15,7 @@
 <div class="{{ include.type | default: " list" }}__item">
   {% if post.collection == 'publications' %}
   <article class="archive__item publication-card" itemscope itemtype="http://schema.org/CreativeWork">
-    <time class="publication-year" datetime="{{ post.date | date: '%Y-%m-%d' }}">{{ post.date | date: '%Y' }}</time>
+    <time class="publication-year" datetime="{{ post.date | date: '%Y-%m-%d' }}">{% if post.year %}{{ post.year }}{% else %}{{ post.date | date: '%Y' }}{% endif %}</time>
     {% if post.header.video %}
     <div class="publication-thumbnail">
       <video autoplay muted loop playsinline controls preload="metadata"

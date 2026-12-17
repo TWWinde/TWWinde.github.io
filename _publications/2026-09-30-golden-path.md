@@ -5,6 +5,7 @@ permalink: /publication/golden-path
 date: 2026-09-30
 venue: "International Conference on Learning Representations"
 venue_short: "ICLR'27"
+year: 2027
 venueurl: "https://iclr.cc/"
 header:
   teaser: golden-path-teaser.png
