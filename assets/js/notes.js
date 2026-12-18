@@ -886,7 +886,8 @@
   /* ---------------------------------------------------------------- share */
   /* A share link lets anyone who has it read one note (latest saved version), read-only.
      The Worker keeps the id -> path list in the notes repo and serves /public/note. */
-  const shareUrlFor = (id) => location.origin + SHARE_PATH + "?s=" + encodeURIComponent(id);
+  // SHARE_PATH is a path locally and a full URL on the live site (base_path = site.url).
+  const shareUrlFor = (id) => new URL(SHARE_PATH, location.href).href.replace(/[?#].*$/, "") + "?s=" + encodeURIComponent(id);
 
   function updateShareButton() {
     const shared = !!state.current && state.shares.has(state.current.path);
