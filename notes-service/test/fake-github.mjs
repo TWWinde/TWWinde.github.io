@@ -82,4 +82,5 @@ export const testEnv = {
   ALLOWED_ORIGINS: "http://localhost:4000",
   SESSION_DAYS: "30",
   SESSION_VERSION: "1",
+  SHARE_CACHE_SECONDS: "0", // tests want to see every change at once; the cache has its own test
 };

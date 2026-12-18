@@ -18,6 +18,10 @@ url                      : https://TWWinde.github.io # The base hostname & proto
 baseurl                  : "" # the subpath of your site, e.g. "/blog"
 repository               : "TWWinde/TWWinde.github.io"
 
+# Private notebook (/notes/ and /notes/share/): URL of the Cloudflare Worker that signs in
+# and reads/writes the notes repo. Source and setup: notes-service/README.md
+notes_api                : "https://twwinde-notebook.twwinde-notebook.workers.dev"
+
 # Site Author - The following control what appear as part of the author content on the side bar.
 #               If a field is blank the icon and link will not appear, otherwise it will be shown.
 #               Additional customization can be done by editing /_includes/author-profile.html

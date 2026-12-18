@@ -25,6 +25,16 @@ Cloudflare Worker (本目录 worker.js)
 - 上传接口 `PUT /api/image` 只新建、不覆盖:同名文件已存在时返回 409。
 - 图片不出现在左侧笔记列表里。删除图片目前需要在 GitHub 仓库里手动删;移动笔记到别的文件夹时,它的 `images/` 不会跟着移动,相对链接会失效。
 
+## 分享
+
+- 打开一篇笔记,点工具栏的 **Share** → *Create link*,得到 `https://twwinde.github.io/notes/share/?s=<id>`。拿到链接的人不用登录就能看这一篇(只读),看到的总是最近保存的版本;看不到其他笔记,也看不到笔记所在的文件夹路径。
+- `<id>` 是 16 字节随机数(128 位),猜不到;链接本身就是凭证,转发给谁谁就能看。
+- **Stop sharing** 让链接失效(Worker 有约 20 秒缓存,最迟 20 秒后生效)。之后再分享会得到新链接,旧的不会复活。
+- 移动或重命名笔记,链接跟着走;删除笔记,链接作废。这两条只对在网页里做的操作成立:用 git 直接移动文件的话,旧链接会失效,需要重新分享。
+- 分享记录存在笔记仓库根目录的 `.shares.json`(`id → 路径`),不出现在笔记列表里。直接改这个文件也能增删分享。
+- 图片:分享页只能取到这篇笔记正文里引用的图片(`GET /public/image`,路径由 Worker 按笔记所在目录解析),仓库里其他图片取不到。
+- 分享页带 `noindex`,并且不在站点地图里。
+
 ## 一次性部署(约 15 分钟)
 
 ### 1. 建私有笔记仓库
@@ -81,7 +91,7 @@ openssl rand -base64 48 | npx wrangler@4 secret put SESSION_SECRET
 
 ### 5. 让主页指向 Worker
 
-编辑 `_pages/notes.html` 顶部的 `notes_api`,填上第 4 步的 Worker 地址,提交并推送主页仓库。GitHub Pages 构建完成后打开 <https://twwinde.github.io/notes/> → *Sign in with GitHub*。
+编辑主页仓库 `_config.yml` 里的 `notes_api`,填上第 4 步的 Worker 地址,提交并推送主页仓库。GitHub Pages 构建完成后打开 <https://twwinde.github.io/notes/> → *Sign in with GitHub*。
 
 ## 本地开发
 
@@ -95,7 +105,7 @@ cd notes-service && npm test
 cd notes-service && npm run dev
 ```
 
-`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。
+`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。
 
 ## 配置项
 
@@ -106,6 +116,7 @@ cd notes-service && npm run dev
 | `FRONTEND_URL` | wrangler.toml | 登录后跳回的页面 |
 | `ALLOWED_ORIGINS` | wrangler.toml | 额外允许调用 API 的来源(本地 Jekyll 等) |
 | `SESSION_DAYS` / `SESSION_VERSION` | wrangler.toml | 会话有效期 / 全部下线开关 |
+| `SHARE_CACHE_SECONDS` | wrangler.toml(可选) | 分享内容的缓存秒数,默认 20;0 为不缓存 |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | secret | OAuth App |
 | `GITHUB_TOKEN` | secret | 只对 `TWWinde/notes` 有 Contents 读写权限的细粒度令牌 |
 | `SESSION_SECRET` | secret | 会话签名密钥,≥32 字符 |

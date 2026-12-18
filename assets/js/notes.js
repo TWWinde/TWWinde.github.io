@@ -5,7 +5,9 @@
   const root = document.getElementById("notebook");
   if (!root) return;
 
+  const NR = window.NotebookRender;
   const API = (root.dataset.api || "").replace(/\/+$/, "");
+  const SHARE_PATH = root.dataset.sharePath || "/notes/share/";
   const TOKEN_KEY = "nb_token";
   const LAST_KEY = "nb_last";
   const VIEW_KEY = "nb_view";
@@ -19,6 +21,10 @@
     user: $("nb-user"), logout: $("nb-logout"), toggleSide: $("nb-toggle-side"),
     path: $("nb-path"), status: $("nb-status"), save: $("nb-save"), del: $("nb-delete"),
     image: $("nb-image"), imageInput: $("nb-image-input"),
+    share: $("nb-share"), shareDialog: $("nb-share-dialog"), shareName: $("nb-share-name"),
+    shareOff: $("nb-share-off"), shareOn: $("nb-share-on"), shareCreate: $("nb-share-create"),
+    shareUrl: $("nb-share-url"), shareCopy: $("nb-share-copy"), shareOpen: $("nb-share-open"),
+    shareStop: $("nb-share-stop"), shareError: $("nb-share-error"),
     conflict: $("nb-conflict"), conflictLoad: $("nb-conflict-load"), conflictOverwrite: $("nb-conflict-overwrite"),
     panes: $("nb-panes"), editor: $("nb-editor"), preview: $("nb-preview"),
   };
@@ -26,6 +32,7 @@
   const state = {
     files: [],
     folders: [], // explicit folders [{ path, sha }] — kept by a placeholder file, may be empty
+    shares: new Map(), // note path -> share id, for notes readable through a public link
     current: null, // { path, sha, saved } — saved = last content known to be on GitHub
     dirty: false,
     saving: null, // Promise while a save is in flight
@@ -102,6 +109,7 @@
   const dirOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
   const baseOf = (path) => path.slice(path.lastIndexOf("/") + 1);
   let dragPath = null;
+  const LINK_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M6.7 9.3a2.6 2.6 0 0 0 3.7 0l2.3-2.3a2.6 2.6 0 0 0-3.7-3.7l-.8.8M9.3 6.7a2.6 2.6 0 0 0-3.7 0L3.3 9a2.6 2.6 0 0 0 3.7 3.7l.8-.8"/></svg>';
   const FOLDER_PLUS_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M1.5 4V12.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V5.5a1 1 0 0 0-1-1H8L6.5 2.5h-4a1 1 0 0 0-1 1z"/><path stroke="currentColor" stroke-width="1.4" d="M8 7v4.5M5.75 9.25h4.5"/></svg>';
 
   function buildTree(files, folders) {
@@ -120,6 +128,7 @@
   }
 
   function renderTree() {
+    updateShareButton();
     const q = el.search.value.trim().toLowerCase();
     const files = state.files.filter((f) => !q || f.path.toLowerCase().includes(q));
     const folders = q ? state.folders.filter((d) => d.path.toLowerCase().includes(q)) : state.folders;
@@ -192,6 +201,13 @@
       b.dataset.dropDir = node.path;
       if (state.current && state.current.path === f.path) b.setAttribute("aria-current", "true");
       if (readDraft(f.path)) b.classList.add("has-draft");
+      if (state.shares.has(f.path)) {
+        const mark = document.createElement("span");
+        mark.className = "nb-note__shared";
+        mark.title = "Shared by link";
+        mark.innerHTML = LINK_SVG;
+        b.prepend(mark); // floated right, so it has to come before the name
+      }
       b.addEventListener("click", () => openNote(f.path));
       b.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openNote(f.path); } });
       b.addEventListener("pointerdown", (e) => beginPress(e, f.path, b));
@@ -326,6 +342,7 @@
     const data = await api("GET", "/api/tree");
     state.files = data.files;
     state.folders = data.folders || [];
+    state.shares = new Map((data.shares || []).map((sh) => [sh.path, sh.id]));
     renderTree();
   }
 
@@ -339,7 +356,7 @@
 
   function renderPreview() {
     if (el.panes.dataset.view === "edit") return;
-    installMathExtension();
+    NR.installMath();
     const html = window.marked ? window.marked.parse(el.editor.value) : el.editor.value;
     installImageHook();
     imageCtx.notePath = state.current ? state.current.path : "";
@@ -349,78 +366,8 @@
     } finally {
       imageCtx.active = false;
     }
-    renderMath();
+    NR.renderMath(el.preview);
     loadPreviewImages();
-  }
-
-  /* ----------------------------------------------------------------- math */
-  /* $...$ and $$...$$ are lifted out by a marked extension before Markdown touches them
-     (so `_`, `*` and backslashes inside a formula survive), emitted as empty placeholders
-     that carry the TeX in a data attribute, and filled in by KaTeX after sanitizing. */
-  let mathInstalled = false;
-
-  function escapeAttr(text) {
-    return text.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  }
-
-  function installMathExtension() {
-    if (mathInstalled || !window.marked || !window.marked.use) return;
-    mathInstalled = true;
-    const placeholder = (tag, token) =>
-      `<${tag} class="nb-math" data-tex="${escapeAttr(token.text)}"${token.display ? ' data-display="1"' : ""}></${tag}>`;
-    window.marked.use({
-      extensions: [
-        {
-          name: "mathBlock",
-          level: "block",
-          start(src) {
-            const i = src.indexOf("$$");
-            return i < 0 ? undefined : i;
-          },
-          tokenizer(src) {
-            const m = /^\$\$([\s\S]+?)\$\$[ \t]*(?:\n|$)/.exec(src);
-            if (m) return { type: "mathBlock", raw: m[0], text: m[1].trim(), display: true };
-          },
-          renderer(token) {
-            return placeholder("div", token) + "\n";
-          },
-        },
-        {
-          name: "mathInline",
-          level: "inline",
-          start(src) {
-            const i = src.indexOf("$");
-            return i < 0 ? undefined : i;
-          },
-          tokenizer(src) {
-            let m = /^\$\$([^$]+?)\$\$/.exec(src);
-            if (m) return { type: "mathInline", raw: m[0], text: m[1].trim(), display: true };
-            // No space just inside the dollars and no digit after, so "$5 and $10" stays text.
-            m = /^\$(?!\s)((?:\\.|[^\\$\n`])+?)(?<!\s)\$(?!\d)/.exec(src);
-            if (m) return { type: "mathInline", raw: m[0], text: m[1], display: false };
-          },
-          renderer(token) {
-            return placeholder("span", token);
-          },
-        },
-      ],
-    });
-  }
-
-  function renderMath() {
-    for (const node of el.preview.querySelectorAll(".nb-math")) {
-      const tex = node.getAttribute("data-tex") || "";
-      const display = node.hasAttribute("data-display");
-      if (!window.katex) {
-        node.textContent = display ? `$$${tex}$$` : `$${tex}$`;
-        continue;
-      }
-      try {
-        window.katex.render(tex, node, { displayMode: display, throwOnError: false });
-      } catch (err) {
-        node.textContent = tex;
-      }
-    }
   }
 
   /* --------------------------------------------------------------- images */
@@ -663,6 +610,8 @@
     el.save.disabled = !enabled;
     el.del.disabled = !enabled;
     el.image.disabled = !enabled;
+    el.share.disabled = !enabled;
+    if (!enabled && el.shareDialog.open) el.shareDialog.close();
   }
 
   async function openNote(path) {
@@ -933,6 +882,100 @@
       setStatus("Delete failed: " + e.message, "error");
     }
   });
+
+  /* ---------------------------------------------------------------- share */
+  /* A share link lets anyone who has it read one note (latest saved version), read-only.
+     The Worker keeps the id -> path list in the notes repo and serves /public/note. */
+  const shareUrlFor = (id) => location.origin + SHARE_PATH + "?s=" + encodeURIComponent(id);
+
+  function updateShareButton() {
+    const shared = !!state.current && state.shares.has(state.current.path);
+    el.share.textContent = shared ? "Shared" : "Share";
+    el.share.classList.toggle("is-on", shared);
+    el.share.title = shared ? "This note has a public link. Click to copy or stop sharing." : "Share this note with a link";
+  }
+
+  function showShareState() {
+    const note = state.current;
+    if (!note) return;
+    const id = state.shares.get(note.path);
+    el.shareName.textContent = note.path;
+    el.shareOff.hidden = !!id;
+    el.shareOn.hidden = !id;
+    el.shareError.hidden = true;
+    el.shareCopy.textContent = "Copy link";
+    if (id) {
+      el.shareUrl.value = shareUrlFor(id);
+      el.shareOpen.href = shareUrlFor(id);
+    }
+  }
+
+  function shareFailed(e) {
+    if (e.status === 401) { el.shareDialog.close(); return; }
+    el.shareError.hidden = false;
+    el.shareError.textContent = e.status === 0 ? "Offline. Try again when you are connected." : "Could not update sharing: " + e.message;
+  }
+
+  el.share.addEventListener("click", () => {
+    if (!state.current) return;
+    showShareState();
+    if (el.shareDialog.showModal) el.shareDialog.showModal(); else el.shareDialog.setAttribute("open", "");
+    if (!el.shareOn.hidden) { el.shareUrl.focus(); el.shareUrl.select(); }
+  });
+
+  el.shareCreate.addEventListener("click", async () => {
+    const note = state.current;
+    if (!note) return;
+    el.shareCreate.disabled = true;
+    try {
+      // What people will read is what is on GitHub, so get pending edits there first.
+      if (state.dirty) await saveNow();
+      const res = await api("POST", "/api/share", { path: note.path });
+      state.shares.set(res.path, res.id);
+      renderTree();
+      showShareState();
+      el.shareUrl.focus();
+      el.shareUrl.select();
+    } catch (e) {
+      shareFailed(e);
+    } finally {
+      el.shareCreate.disabled = false;
+    }
+  });
+
+  el.shareStop.addEventListener("click", async () => {
+    const note = state.current;
+    const id = note && state.shares.get(note.path);
+    if (!id || !confirm("Stop sharing this note? The link will stop working for everyone who has it.")) return;
+    el.shareStop.disabled = true;
+    try {
+      await api("DELETE", "/api/share", { id });
+      state.shares.delete(note.path);
+      renderTree();
+      showShareState();
+    } catch (e) {
+      shareFailed(e);
+    } finally {
+      el.shareStop.disabled = false;
+    }
+  });
+
+  el.shareCopy.addEventListener("click", async () => {
+    const url = el.shareUrl.value;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(url);
+      ok = true;
+    } catch {
+      el.shareUrl.focus();
+      el.shareUrl.select();
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+    }
+    el.shareCopy.textContent = ok ? "Copied" : "Press Ctrl/Cmd+C";
+  });
+  el.shareUrl.addEventListener("focus", () => el.shareUrl.select());
+  // Click on the backdrop closes the dialog.
+  el.shareDialog.addEventListener("click", (e) => { if (e.target === el.shareDialog) el.shareDialog.close(); });
 
   /* --------------------------------------------------------------- layout */
   const mobile = () => window.matchMedia("(max-width: 760px)").matches;

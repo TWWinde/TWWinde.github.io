@@ -1,0 +1,24 @@
+---
+permalink: /notes/share/
+title: "Shared note"
+layout: default
+sitemap: false
+---
+{% include base_path %}
+<meta name="robots" content="noindex, nofollow">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
+<link rel="stylesheet" href="{{ base_path }}/assets/css/notes.css?v={{ site.time | date: '%s' }}">
+
+<div id="nb-share-page" class="nb nb-shared" data-api="{{ site.notes_api }}">
+  <article class="nb-shared__card">
+    <p class="nb-shared__meta">Shared note <span aria-hidden="true">&middot;</span> read-only</p>
+    <p class="nb-shared__msg" id="nb-shared-msg" role="status">Loading…</p>
+    <div class="nb-preview nb-shared__body" id="nb-shared-body" hidden></div>
+  </article>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
+<script src="{{ base_path }}/assets/js/notes-render.js?v={{ site.time | date: '%s' }}"></script>
+<script src="{{ base_path }}/assets/js/notes-share.js?v={{ site.time | date: '%s' }}"></script>

@@ -11,6 +11,10 @@
  *   (the page turns it into a blob: URL because <img> cannot send the Bearer
  *   header); PUT /api/image takes raw bytes and only creates, never overwrites.
  *   /api/tree lists notes and folders only, never images.
+ * - Sharing: a note can be given a random, unguessable share id. The id -> path list
+ *   lives in the notes repo itself (SHARES_FILE, hidden from the note list). Anyone
+ *   holding the id can read that one note through GET /public/note and the images
+ *   the note references through GET /public/image — nothing else, and no login.
  *
  * Secrets (wrangler secret put ...):
  *   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_TOKEN, SESSION_SECRET
@@ -32,6 +36,9 @@ const IMAGE_TYPES = {
 };
 const STATE_TTL_SECONDS = 30 * 60;
 const KEEP_FILE = ".keep";
+const SHARES_FILE = ".shares.json";
+const SHARE_ID_RE = /^[A-Za-z0-9_-]{22}$/; // 16 random bytes, base64url
+const SHARE_CACHE_SECONDS = 20;
 
 export default {
   async fetch(request, env) {
@@ -46,6 +53,12 @@ export default {
     try {
       if (url.pathname === "/auth/login") return await login(url, env);
       if (url.pathname === "/auth/callback") return await callback(request, url, env);
+
+      if (url.pathname.startsWith("/public/")) {
+        // Read-only, no session: the share id in the query is the only credential.
+        if (request.method !== "GET") throw new HttpError(405, "method not allowed");
+        return withHeaders(await publicApi(url, env), { ...(cors || {}), "X-Robots-Tag": "noindex, nofollow" });
+      }
 
       if (url.pathname.startsWith("/api/")) {
         if (!cors && origin) return json({ error: "origin not allowed" }, 403);
@@ -213,8 +226,14 @@ async function api(request, url, env, session) {
   switch (route) {
     case "GET /api/me":
       return json({ login: session.sub, repo: env.NOTES_REPO, exp: session.exp });
-    case "GET /api/tree":
-      return json(await listNotes(env));
+    case "GET /api/tree": {
+      const tree = await listNotes(env);
+      const hasShares = tree.hasShares;
+      delete tree.hasShares;
+      // A broken share list must not take the whole notebook down.
+      tree.shares = hasShares ? await listShares(env).catch(() => []) : [];
+      return json(tree);
+    }
     case "GET /api/file":
       return json(await readNote(env, checkPath(url.searchParams.get("path"))));
     case "PUT /api/file": {
@@ -223,7 +242,10 @@ async function api(request, url, env, session) {
     }
     case "DELETE /api/file": {
       const body = await readJson(request);
-      await deleteNote(env, checkPath(body.path), body.sha);
+      const path = checkPath(body.path);
+      await deleteNote(env, path, body.sha);
+      // A deleted note must not stay reachable through an old link (or come back if the name is reused).
+      await updateShares(env, (shares) => dropShares(shares, (sh) => sh.path === path), `Stop sharing ${path}`).catch(logShareError);
       return json({ ok: true });
     }
     case "POST /api/rename": {
@@ -235,7 +257,47 @@ async function api(request, url, env, session) {
       if (body.sha && body.sha !== current.sha) throw new HttpError(409, "conflict");
       const created = await writeNote(env, to, current.content, null, `Rename ${from} -> ${to}`);
       await deleteNote(env, from, current.sha, `Rename ${from} -> ${to}`);
+      // Share links follow the note to its new path.
+      await updateShares(
+        env,
+        (shares) => {
+          let changed = false;
+          for (const sh of Object.values(shares)) if (sh.path === from) { sh.path = to; changed = true; }
+          return { changed };
+        },
+        `Move share ${from} -> ${to}`,
+      ).catch(logShareError);
       return json(created);
+    }
+    case "GET /api/shares":
+      return json({ shares: await listShares(env) });
+    case "POST /api/share": {
+      const body = await readJson(request);
+      const path = checkPath(body.path);
+      await readNote(env, path); // 404 if there is no such note
+      const share = await updateShares(
+        env,
+        (shares) => {
+          const existing = Object.entries(shares).find(([, sh]) => sh.path === path);
+          if (existing) return { changed: false, value: { id: existing[0], ...existing[1] } };
+          const id = b64urlEncodeBytes(crypto.getRandomValues(new Uint8Array(16)));
+          shares[id] = { path, created: new Date().toISOString() };
+          return { changed: true, value: { id, ...shares[id] } };
+        },
+        `Share ${path}`,
+      );
+      return json(share);
+    }
+    case "DELETE /api/share": {
+      const body = await readJson(request);
+      const byId = typeof body.id === "string" && SHARE_ID_RE.test(body.id) ? body.id : null;
+      const path = byId ? null : checkPath(body.path);
+      const removed = await updateShares(
+        env,
+        (shares) => dropShares(shares, (sh, id) => (byId ? id === byId : sh.path === path)),
+        `Stop sharing ${path || "a note"}`,
+      );
+      return json({ ok: true, removed });
     }
     case "POST /api/folder": {
       // Git has no empty folders, so a folder is kept alive by a hidden placeholder file.
@@ -268,6 +330,7 @@ async function listNotes(env) {
   const data = await res.json();
   const blobs = data.tree.filter((e) => e.type === "blob");
   return {
+    hasShares: blobs.some((e) => e.path === SHARES_FILE),
     files: blobs
       .filter((e) => e.path.toLowerCase().endsWith(".md") && !hiddenPath(e.path))
       .map((e) => ({ path: e.path, sha: e.sha, size: e.size })),
@@ -320,6 +383,173 @@ async function deleteNote(env, path, sha, message) {
   if (res.status === 409 || res.status === 422) throw new HttpError(409, "conflict");
   if (res.status === 404) throw new HttpError(404, "note not found");
   await ensureOk(res);
+}
+
+/* ---------------------------------------------------------------- shares */
+
+// Per-isolate cache so a popular (or hammered) link does not burn the GitHub rate limit.
+// Cost: a stopped share can stay readable for up to SHARE_CACHE_SECONDS.
+const shareCache = { registry: null, notes: new Map() };
+
+function shareTtlMs(env) {
+  const n = Number(env.SHARE_CACHE_SECONDS ?? SHARE_CACHE_SECONDS);
+  return Number.isFinite(n) && n > 0 ? n * 1000 : 0;
+}
+
+function clearShareCache() {
+  shareCache.registry = null;
+  shareCache.notes.clear();
+}
+
+function logShareError(err) {
+  console.error("share list update failed", err && err.message);
+}
+
+/* Returns { sha, shares: { id: { path, created } } }. A missing file is an empty list. */
+async function readShares(env) {
+  const res = await gh(env, `/repos/${env.NOTES_REPO}/contents/${SHARES_FILE}?ref=${encodeURIComponent(branch(env))}`);
+  if (res.status === 404) return { sha: null, shares: {} };
+  await ensureOk(res);
+  const data = await res.json();
+  let parsed;
+  try {
+    parsed = JSON.parse(b64ToUtf8(data.content || "") || "{}");
+  } catch {
+    // Refuse rather than treat it as empty: the next write would wipe every link.
+    throw new HttpError(500, "share list is unreadable");
+  }
+  const shares = {};
+  for (const [id, sh] of Object.entries((parsed && parsed.shares) || {})) {
+    if (SHARE_ID_RE.test(id) && sh && typeof sh.path === "string") {
+      shares[id] = { path: sh.path, created: typeof sh.created === "string" ? sh.created : "" };
+    }
+  }
+  return { sha: data.sha, shares };
+}
+
+async function listShares(env) {
+  const { shares } = await readShares(env);
+  return Object.entries(shares).map(([id, sh]) => ({ id, ...sh }));
+}
+
+function dropShares(shares, match) {
+  let removed = 0;
+  for (const [id, sh] of Object.entries(shares)) {
+    if (match(sh, id)) { delete shares[id]; removed++; }
+  }
+  return { changed: removed > 0, value: removed };
+}
+
+/* Read-modify-write of the share list; retried when someone else wrote in between. */
+async function updateShares(env, mutate, message) {
+  for (let attempt = 0; ; attempt++) {
+    const reg = await readShares(env);
+    const result = mutate(reg.shares);
+    if (!result.changed) return result.value;
+    const body = JSON.stringify({ version: 1, shares: reg.shares }, null, 2) + "\n";
+    try {
+      await writeNote(env, SHARES_FILE, body, reg.sha, message);
+      clearShareCache();
+      return result.value;
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 409) || attempt >= 2) throw err;
+    }
+  }
+}
+
+/* The note behind a share id, or 404. Unknown, malformed and stopped ids all look the same. */
+async function sharedNote(env, id) {
+  const gone = () => new HttpError(404, "share not found");
+  if (typeof id !== "string" || !SHARE_ID_RE.test(id)) throw gone();
+  const ttl = shareTtlMs(env);
+  const now = Date.now();
+  const hit = shareCache.notes.get(id);
+  if (hit && hit.until > now) return hit.note;
+
+  let shares = shareCache.registry && shareCache.registry.until > now ? shareCache.registry.shares : null;
+  if (!shares) {
+    shares = (await readShares(env)).shares;
+    if (ttl) shareCache.registry = { until: now + ttl, shares };
+  }
+  const entry = shares[id];
+  if (!entry) throw gone();
+  let note;
+  try {
+    note = await readNote(env, checkPath(entry.path));
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 404 || err.status === 400)) throw gone();
+    throw err;
+  }
+  note.images = noteImagePaths(note.content, note.path);
+  if (ttl) {
+    if (shareCache.notes.size > 500) shareCache.notes.clear();
+    shareCache.notes.set(id, { until: now + ttl, note });
+  }
+  return note;
+}
+
+async function publicApi(url, env) {
+  const id = url.searchParams.get("s");
+  switch (url.pathname) {
+    case "/public/note": {
+      const note = await sharedNote(env, id);
+      const base = note.path.slice(note.path.lastIndexOf("/") + 1);
+      // Only the file name: the folder structure stays private.
+      return json({ name: base.replace(/\.md$/i, ""), content: note.content });
+    }
+    case "/public/image": {
+      const note = await sharedNote(env, id);
+      // Resolved here, against the note's own folder, and only if the note really uses it.
+      const path = resolveRelativeImage(url.searchParams.get("src"), note.path);
+      if (!path || !note.images.has(path)) throw new HttpError(404, "image not found");
+      const res = await readImage(env, checkImagePath(path));
+      return withHeaders(res, { "Cache-Control": "public, max-age=300" });
+    }
+    default:
+      throw new HttpError(404, "not found");
+  }
+}
+
+/* Relative image reference -> repo path. null = not a repo image (external, data:, …); "" = refused.
+   Mirrors resolveImagePath() in assets/js/notes.js. */
+export function resolveRelativeImage(src, notePath) {
+  const s = String(src || "").trim();
+  if (!s || /^[a-z][a-z0-9+.-]*:/i.test(s) || s.startsWith("//")) return null;
+  let p = s.replace(/[?#].*$/, "");
+  if (!p) return null;
+  try {
+    p = decodeURIComponent(p);
+  } catch {
+    return "";
+  }
+  const dir = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
+  const parts = p.startsWith("/") ? [] : dir.split("/").filter(Boolean);
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) return "";
+      parts.pop();
+      continue;
+    }
+    if (seg.startsWith(".")) return "";
+    parts.push(seg);
+  }
+  const out = parts.join("/");
+  return out && Object.hasOwn(IMAGE_TYPES, extOf(out)) ? out : "";
+}
+
+/* Repo paths of every image a note refers to: ![](…), <img src=…> and [ref]: … definitions. */
+export function noteImagePaths(content, notePath) {
+  const found = new Set();
+  const add = (src) => {
+    const path = resolveRelativeImage(src, notePath);
+    if (path) found.add(path);
+  };
+  for (const m of content.matchAll(/!\[[^\]]*\]\(\s*<([^>\n]+)>/g)) add(m[1]);
+  for (const m of content.matchAll(/!\[[^\]]*\]\(\s*([^)\s<]+)/g)) add(m[1]);
+  for (const m of content.matchAll(/<img\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) add(m[1] ?? m[2] ?? m[3]);
+  for (const m of content.matchAll(/^ {0,3}\[[^\]\n]+\]:\s*<?([^\s>]+)>?/gm)) add(m[1]);
+  return found;
 }
 
 async function readImage(env, path) {

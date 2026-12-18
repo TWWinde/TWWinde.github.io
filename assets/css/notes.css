@@ -196,3 +196,44 @@ body.nb-dragging, body.nb-dragging * { cursor: grabbing !important; user-select:
   .nb-bar { gap: 0.4rem; padding: 0.5rem; }
   .nb-bar .nb-btn, .nb-views button { padding: 0.45rem 0.55rem; font-size: 0.78rem; }
 }
+
+/* sharing: toolbar button, marker in the note list, dialog */
+.nb-btn--share.is-on { color: var(--nb-accent); border-color: var(--nb-accent); background: var(--nb-accent-soft); }
+.nb-note__shared { float: right; margin-left: 0.4rem; color: var(--nb-accent); line-height: inherit; }
+.nb-note__shared svg { vertical-align: -1px; }
+
+.nb-dialog {
+  width: min(32rem, calc(100vw - 2rem)); padding: 0; border-radius: 14px;
+  color: var(--nb-text); background: var(--nb-surface); border: 1px solid var(--nb-border);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.22);
+}
+.nb-dialog::backdrop { background: rgba(15, 23, 22, 0.45); }
+.nb-dialog__body { margin: 0; padding: 1.4rem 1.5rem 1.25rem; }
+.nb-dialog h2 { margin: 0 0 0.2rem; padding: 0; border: 0; font-size: 1.15rem; line-height: 1.3; color: var(--nb-text); }
+.nb-dialog p { margin: 0 0 1rem; font-size: 0.9rem; line-height: 1.55; }
+.nb-dialog__path { font-family: var(--nb-mono); font-size: 0.8rem !important; color: var(--nb-text-light); overflow-wrap: anywhere; }
+.nb-dialog__link { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+.nb-dialog__link .nb-input { flex: 1; margin: 0; font-family: var(--nb-mono); font-size: 0.8rem; }
+.nb-dialog__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 0.5rem; }
+.nb-dialog__spacer { flex: 1; }
+.nb-dialog a.nb-btn { text-decoration: none; display: inline-block; }
+.nb-dialog__error { margin: 1rem 0 0 !important; color: var(--nb-danger); }
+
+/* public, read-only page of a shared note (/notes/share/) */
+.nb-shared { padding: 1.5rem 1rem 3rem; }
+.nb-shared__card {
+  max-width: 50rem; margin: 0 auto; padding: 1.75rem clamp(1.1rem, 4vw, 2.75rem) 2.5rem;
+  background: var(--nb-surface); border: 1px solid var(--nb-border); border-radius: 14px;
+}
+.nb-shared__meta {
+  margin: 0 0 1.25rem; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--nb-text-light);
+}
+.nb-shared__msg { margin: 2.5rem 0; text-align: center; color: var(--nb-text-light); }
+.nb-shared__msg.is-error { color: var(--nb-text); }
+.nb-shared__body { overflow: visible; padding: 0; font-size: 1rem; }
+.nb-shared__body img, .nb-shared__body img.nb-img--full { max-width: 100%; max-height: none; cursor: default; }
+@media (max-width: 760px) {
+  .nb-shared { padding: 0.75rem 0.6rem 2rem; }
+  .nb-dialog__link { flex-direction: column; }
+}

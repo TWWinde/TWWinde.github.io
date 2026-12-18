@@ -78,16 +78,16 @@ http
   })
   .listen(8787);
 
-function renderPage() {
-  const src = fs.readFileSync(path.join(site, "_pages/notes.html"), "utf8").replace(/^---[\s\S]*?---\n/, "");
+function renderPage(file, title) {
+  const src = fs.readFileSync(path.join(site, "_pages", file), "utf8").replace(/^---[\s\S]*?---\n/, "");
   const content = src
     .replace("{% include base_path %}", "")
     .replace(/\{\{ base_path \}\}/g, "")
     .replace(/\{\{ site\.time[^}]*\}\}/g, String(Date.now()))
-    .replace("{{ page.notes_api }}", "http://localhost:8787");
+    .replace("{{ site.notes_api }}", "http://localhost:8787");
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Notebook (dev)</title>
+<title>${title} (dev)</title>
 <link rel="stylesheet" href="https://twwinde.github.io/assets/css/main.css">
 <script>try{if(localStorage.getItem("theme")==="dark")document.documentElement.setAttribute("data-theme","dark")}catch(e){}</script>
 </head><body><div class="masthead"><div style="padding:22px 1.25rem;font-weight:700">Wenwu Tang（唐文武） — dev preview</div></div>
@@ -100,9 +100,13 @@ http
     const url = new URL(req.url, "http://localhost:4000");
     if (url.pathname === "/notes/" || url.pathname === "/notes") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      return res.end(renderPage());
+      return res.end(renderPage("notes.html", "Notebook"));
     }
-    if (url.pathname === "/assets/js/notes.js" || url.pathname === "/assets/css/notes.css") {
+    if (url.pathname === "/notes/share/") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(renderPage("notes-share.html", "Shared note"));
+    }
+    if (/^\/assets\/(js|css)\/notes[\w-]*\.(js|css)$/.test(url.pathname)) {
       res.writeHead(200, { "Content-Type": types[path.extname(url.pathname)] });
       return res.end(fs.readFileSync(path.join(site, url.pathname)));
     }

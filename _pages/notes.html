@@ -3,14 +3,12 @@ permalink: /notes/
 title: "Notebook"
 layout: default
 sitemap: false
-# URL of the deployed notes-service Worker (see notes-service/README.md).
-notes_api: "https://twwinde-notebook.twwinde-notebook.workers.dev"
 ---
 {% include base_path %}
 <meta name="robots" content="noindex, nofollow">
 <link rel="stylesheet" href="{{ base_path }}/assets/css/notes.css?v={{ site.time | date: '%s' }}">
 
-<div id="notebook" class="nb" data-api="{{ page.notes_api }}">
+<div id="notebook" class="nb" data-api="{{ site.notes_api }}" data-share-path="{{ base_path }}/notes/share/">
   <section class="nb-signin" id="nb-signin" hidden>
     <div class="nb-signin__card">
       <h1>Notebook</h1>
@@ -48,6 +46,7 @@ notes_api: "https://twwinde-notebook.twwinde-notebook.workers.dev"
         </div>
         <button type="button" class="nb-btn" id="nb-image" title="Insert image (or paste / drop one into the editor)" disabled>Image</button>
         <input type="file" id="nb-image-input" accept="image/png,image/jpeg,image/gif,image/webp,image/svg+xml" multiple hidden>
+        <button type="button" class="nb-btn nb-btn--share" id="nb-share" title="Share this note with a link" disabled>Share</button>
         <button type="button" class="nb-btn" id="nb-save" title="Save (Ctrl/Cmd+S)" disabled>Save</button>
         <button type="button" class="nb-btn nb-btn--danger" id="nb-delete" title="Delete note" disabled>Delete</button>
       </header>
@@ -64,10 +63,42 @@ notes_api: "https://twwinde-notebook.twwinde-notebook.workers.dev"
       </div>
     </main>
   </section>
+
+  <dialog class="nb-dialog" id="nb-share-dialog" aria-labelledby="nb-share-heading">
+    <form method="dialog" class="nb-dialog__body">
+      <h2 id="nb-share-heading">Share note</h2>
+      <p class="nb-dialog__path" id="nb-share-name"></p>
+
+      <div id="nb-share-off">
+        <p>Create a link that lets anyone who has it read this note. They cannot edit it, and they cannot see your other notes.</p>
+        <div class="nb-dialog__actions">
+          <button type="submit" class="nb-btn">Cancel</button>
+          <button type="button" class="nb-btn nb-btn--primary" id="nb-share-create">Create link</button>
+        </div>
+      </div>
+
+      <div id="nb-share-on" hidden>
+        <p>Anyone with this link can read the latest saved version of this note. No sign-in needed.</p>
+        <div class="nb-dialog__link">
+          <input type="text" class="nb-input" id="nb-share-url" readonly aria-label="Share link">
+          <button type="button" class="nb-btn nb-btn--primary" id="nb-share-copy">Copy link</button>
+        </div>
+        <div class="nb-dialog__actions">
+          <button type="button" class="nb-btn nb-btn--danger" id="nb-share-stop">Stop sharing</button>
+          <span class="nb-dialog__spacer"></span>
+          <a class="nb-btn" id="nb-share-open" target="_blank" rel="noopener">Open</a>
+          <button type="submit" class="nb-btn">Done</button>
+        </div>
+      </div>
+
+      <p class="nb-dialog__error" id="nb-share-error" hidden></p>
+    </form>
+  </dialog>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
+<script src="{{ base_path }}/assets/js/notes-render.js?v={{ site.time | date: '%s' }}"></script>
 <script src="{{ base_path }}/assets/js/notes.js?v={{ site.time | date: '%s' }}"></script>
