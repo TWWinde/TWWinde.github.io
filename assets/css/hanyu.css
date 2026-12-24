@@ -73,6 +73,7 @@ html[data-theme="dark"] .hy {
 .hy-title { font-size: clamp(1.7rem, 4vw, 2.4rem); line-height: 1.1; }
 .hy-sub { margin-top: 0.35rem !important; font-size: 1.02rem; color: var(--hy-text-muted); }
 .hy-sub__zh { color: var(--hy-accent); font-weight: 600; }
+.hy-sub__py { font-size: 0.9em; }
 .hy-stats { margin-top: 0.5rem !important; font-size: 0.88rem; color: var(--hy-text-muted); }
 .hy-stats strong { color: var(--hy-text); }
 .hy-head__tools { display: flex; align-items: center; gap: 0.5rem; flex: 0 1 22rem; min-width: min(100%, 15rem); }
@@ -297,13 +298,15 @@ html[data-theme="dark"] .hy .hy-fav[aria-pressed="true"] { color: #fbbf24; borde
 .hy-pattern .hy-explain { margin-bottom: 0 !important; }
 .hy-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .hy .hy-fchip {
-  display: inline-flex; flex-direction: column; align-items: flex-start; min-height: 40px; padding: 0.35rem 0.7rem;
+  display: inline-flex; flex-direction: column; align-items: flex-start; min-height: 44px; max-width: 100%; padding: 0.35rem 0.7rem;
   font: inherit; text-align: left; color: var(--hy-text); background: var(--hy-surface); cursor: pointer;
   border: 1px solid var(--hy-border); border-radius: 10px;
 }
 .hy .hy-fchip:hover { border-color: var(--hy-accent); }
 .hy .hy-fchip[aria-pressed="true"] { border-color: var(--hy-accent); background: var(--hy-accent-soft); }
+.hy-fchip__top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.35em; min-width: 0; }
 .hy-fchip__zh { font-size: 1.05rem; line-height: 1.3; }
+.hy-fchip__py { font-size: 0.8rem; line-height: 1.3; overflow-wrap: anywhere; }
 .hy-fchip__de { font-size: 0.74rem; color: var(--hy-text-muted); }
 .hy-pattern__out { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--hy-border); margin-top: auto; }
 .hy-pattern__text { min-width: 0; }
@@ -336,6 +339,8 @@ html[data-theme="dark"] .hy .hy-fav[aria-pressed="true"] { color: #fbbf24; borde
 .hy .hy-tone .hy-contour__line { fill: none; }
 .hy-tone--0 .hy-contour__dot { fill: var(--hy-t0); }
 .hy-series { display: flex; flex-wrap: wrap; gap: 0.3rem 1rem; margin-top: 0.8rem !important; font-size: 1.6rem; color: var(--hy-text-muted); }
+.hy-series__item { display: inline-flex; flex-direction: column; align-items: center; line-height: 1.25; }
+.hy-series__py { font-size: 0.95rem; }
 .hy-exlist { display: grid; gap: 0.35rem; margin-top: 0.5rem; }
 .hy-ex { display: flex; flex-wrap: wrap; align-items: center; gap: 0.15rem 0.6rem; padding: 0.3rem 0.3rem 0.3rem 0.65rem; background: var(--hy-muted); border-radius: 10px; }
 .hy-ex__zh { font-size: 1.25rem; color: var(--hy-text); }

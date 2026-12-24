@@ -343,7 +343,7 @@
 
   /* ---------- state ---------- */
   function defaults() {
-    return { settings: { pinyin: true, german: true, tones: false, slow: false }, fav: {}, learned: {}, seen: {}, box: {}, last: null, fcDir: "de" };
+    return { settings: { pinyin: true, german: true, tones: false, slow: false, muteTip: false }, fav: {}, learned: {}, seen: {}, box: {}, last: null, fcDir: "de" };
   }
   function flagMap(o) {
     var r = {};
@@ -400,15 +400,26 @@
     var synth = null;
     try { synth = global.speechSynthesis && typeof global.SpeechSynthesisUtterance === "function" ? global.speechSynthesis : null; } catch (e) { synth = null; }
     var voice = null, token = 0, activeBtn = null, seq = null, poll = null, voicesChecked = false;
+    var voiceCount = 0, zhCount = 0;
+    /* Mobile engines: keep the live utterance referenced (Safari garbage-collects it and then fires no events). */
+    var current = null, curStarted = false, delayTimer = null, lastCancel = -1e9;
+    var everStarted = false;          /* some utterance has really started on this page */
+    var gestured = false;             /* the user has tapped/clicked at least once */
+    var inGesture = false;            /* true while a tap/click is being dispatched */
+    var unlockTried = false, unlockU = null, unlockDone = true, sessionSet = false;
+    var RESTART_DELAY = 120, START_TIMEOUT = 4000, CAP = 20000;
+
+    function now() { return Date.now(); }
 
     function pickVoice() {
       if (!synth) return;
       var list = [];
       try { list = synth.getVoices() || []; } catch (e) { list = []; }
-      var best = null, bestScore = -1;
+      var best = null, bestScore = -1, zh = 0;
       list.forEach(function (v) {
         var lang = String(v.lang || "").toLowerCase().replace(/_/g, "-");
         var name = String(v.name || "").toLowerCase();
+        if (/^(zh|cmn|yue)(-|$)/.test(lang)) zh++;
         if (/hk|yue|mo\b|cantonese|粤|粵|廣東|广东/.test(lang + " " + name)) return;
         var s = -1;
         if (lang === "zh-cn" || lang === "zh-hans-cn" || lang === "zh-hans" || lang.indexOf("cmn-hans") === 0 || lang === "cmn-cn") s = 10;
@@ -423,6 +434,7 @@
         if (s > bestScore) { bestScore = s; best = v; }
       });
       voice = best;
+      voiceCount = list.length; zhCount = zh;
       if (list.length) voicesChecked = true;
     }
     if (synth) {
@@ -430,6 +442,85 @@
       try {
         if (synth.addEventListener) synth.addEventListener("voiceschanged", function () { pickVoice(); checkNotice(); });
         else synth.onvoiceschanged = function () { pickVoice(); checkNotice(); };
+      } catch (e) { /* ignore */ }
+    }
+    /* Always a hyphenated BCP-47 tag (Android reports "zh_CN"). */
+    function voiceLang() {
+      var l = voice && voice.lang ? String(voice.lang).replace(/_/g, "-").replace(/-?#.*$/, "") : "";
+      return /^(zh|cmn)(-|$)/i.test(l) ? l : "zh-CN";
+    }
+
+    /* ---- platform guess (for hints and the diagnostic line) ---- */
+    function platform() {
+      var nav = global.navigator || {}, ua = String(nav.userAgent || "");
+      var ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && nav.maxTouchPoints > 1);
+      var android = /Android/.test(ua);
+      var os = ios ? (/iPad|Macintosh/.test(ua) ? "iPadOS" : "iOS") : android ? "Android" : "Desktop";
+      var app = ua.match(/MicroMessenger|QQ\/|Weibo|FBAN|FBAV|Instagram|Line\/|DingTalk|AlipayClient/);
+      if (app) {
+        var names = { "MicroMessenger": "WeChat", "QQ/": "QQ", "FBAN": "Facebook", "FBAV": "Facebook", "Line/": "LINE", "AlipayClient": "Alipay" };
+        return { kind: "inapp", ios: ios, label: os + " " + (names[app[0]] || app[0]) + "-App" };
+      }
+      var br;
+      if (ios) br = /CriOS/.test(ua) ? "Chrome" : /FxiOS/.test(ua) ? "Firefox" : /EdgiOS/.test(ua) ? "Edge" : "Safari";
+      else br = /SamsungBrowser/.test(ua) ? "Samsung Internet" : /Firefox\//.test(ua) ? "Firefox" : /Edg(A|e)?\//.test(ua) ? "Edge"
+        : /OPR\//.test(ua) ? "Opera" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "Browser";
+      return { kind: ios ? "ios" : android ? "android" : "other", ios: ios, label: os + " " + br };
+    }
+    var SILENT_TEXT = {
+      inapp: "In diesem App-internen Browser (z. B. WeChat) fehlt oft die Sprachausgabe. Bitte öffnen Sie die Seite über „Im Browser öffnen“ in Safari oder Chrome.",
+      ios: "Kein Ton zu hören? Bitte prüfen Sie, ob der Stummmodus ausgeschaltet ist (Schalter an der Seite bzw. Stummmodus im Kontrollzentrum) und die Lautstärke hoch genug ist.",
+      android: "Für die Aussprache braucht Android eine Sprachausgabe mit chinesischer Stimme: Einstellungen → System → Sprachen & Eingabe → Text-in-Sprache-Ausgabe. Installieren Sie dort die Sprachdaten für Chinesisch (z. B. über „Sprachdienste von Google“).",
+      other: "Die Aussprache konnte nicht abgespielt werden. Bitte prüfen Sie Lautstärke und Sprachausgabe Ihres Geräts oder versuchen Sie einen anderen Browser."
+    };
+    var silentShown = false;
+    function reportSilent(reason) {
+      if (silentShown) return;
+      silentShown = true;
+      var p = platform();
+      showNotice(SILENT_TEXT[p.kind], "Diagnose: " + p.label + " · " + voiceCount + " Stimmen, " + zhCount + " chinesisch · Stimme: " +
+        (voice && voice.name ? voice.name : "keine") + " · " + reason);
+    }
+    /* iOS in silent mode fires every event normally, so it cannot be detected: one quiet tip, remembered. */
+    function muteTip() {
+      if (state.settings.muteTip || !platform().ios) return;
+      state.settings.muteTip = true; save();
+      showNotice("Kein Ton? Bitte Stummmodus ausschalten und Lautstärke prüfen.");
+    }
+
+    function engineBusy() { try { return !!(synth.speaking || synth.pending); } catch (e) { return false; } }
+    function engineSpeaking() { try { return !!synth.speaking; } catch (e) { return false; } }
+    function cancelEngine() { lastCancel = now(); try { synth.cancel(); } catch (e) { /* ignore */ } }
+    function audioSession() {
+      if (sessionSet) return;
+      sessionSet = true;
+      /* Safari 16.4+: may let speech play with the ring/silent switch on (unverified, best effort). */
+      try { var nav = global.navigator; if (nav && nav.audioSession) nav.audioSession.type = "playback"; } catch (e) { /* ignore */ }
+    }
+
+    /* iOS only speaks inside a user gesture until the page is "unlocked": speak a silent utterance on the first tap. */
+    function onGesture() {
+      gestured = true; inGesture = true;
+      setTimeout(function () { inGesture = false; }, 0);
+      if (unlockTried) return;
+      unlockTried = true;
+      audioSession();
+      /* An own utterance that never started is stuck: the tapped button's handler will cancel it and speak itself. */
+      if (current || engineBusy()) return;
+      var u = new global.SpeechSynthesisUtterance(" ");
+      u.volume = 0; u.lang = "zh-CN"; u.rate = 1;
+      unlockU = u; unlockDone = false;
+      u.onstart = function () { everStarted = true; };
+      u.onend = u.onerror = function () { unlockDone = true; };
+      setTimeout(function () { unlockDone = true; }, 2000);
+      try { synth.speak(u); } catch (e) { unlockDone = true; }
+    }
+    if (synth) {
+      try {
+        document.addEventListener("touchend", onGesture, true);
+        document.addEventListener("click", onGesture, true);
+        /* Chrome keeps speaking after the page is left or reloaded. */
+        if (global.addEventListener) global.addEventListener("pagehide", function () { stop(); });
       } catch (e) { /* ignore */ }
     }
 
@@ -451,41 +542,85 @@
     function speak(text, opts) {
       opts = opts || {};
       if (!opts.seq && seq) stopSeq();
-      if (!synth || !text) { checkNotice(true); if (opts.onerror) opts.onerror(); return false; }
-      if (!opts.seq && opts.btn && opts.btn === activeBtn) { stop(); return false; }
+      if (!synth || !text) {
+        checkNotice(true);
+        if (!synth) reportSilent("keine Sprachausgabe");
+        if (opts.onerror) opts.onerror();
+        return false;
+      }
+      /* Second press on the playing button stops it, unless nothing has ever been heard (a blocked auto-play): then play. */
+      if (!opts.seq && opts.btn && opts.btn === activeBtn && (curStarted || everStarted)) { stop(); return false; }
+      audioSession();
+      if (opts.btn && !opts.seq) muteTip();
       token++;
-      var my = token, done = false, started = Date.now();
-      try { synth.cancel(); } catch (e) { /* ignore */ }
+      var my = token, done = false, started = false, quiet = 0, t0 = 0, myPoll = null;
+      var afterGesture = gestured, prev = current;
       if (poll) { clearInterval(poll); poll = null; }
+      if (delayTimer) { clearTimeout(delayTimer); delayTimer = null; }
       setActive(opts.btn);
       var u = new global.SpeechSynthesisUtterance(text);
-      u.lang = voice && voice.lang ? voice.lang : "zh-CN";
+      u.lang = voiceLang();
       if (voice) u.voice = voice;
       u.rate = typeof opts.rate === "number" ? opts.rate : rate(!!opts.slow);
       u.pitch = 1;
+      current = u; curStarted = false;
+      function markStarted() {
+        started = true; everStarted = true;
+        if (current === u) curStarted = true;
+      }
       function finish(ok) {
         if (done || my !== token) return;
         done = true;
-        if (poll) { clearInterval(poll); poll = null; }
+        if (myPoll) { clearInterval(myPoll); if (poll === myPoll) poll = null; myPoll = null; }
+        if (current === u) { current = null; curStarted = false; }
         clearActive();
         if (ok && opts.onend) opts.onend();
         if (!ok && opts.onerror) opts.onerror();
       }
+      u.onstart = markStarted;
+      u.onboundary = markStarted;
       u.onend = function () { finish(true); };
       u.onerror = function (e) {
-        if (e && (e.error === "interrupted" || e.error === "canceled")) { if (my === token) finish(false); return; }
+        var err = e && e.error;
+        if (err === "interrupted" || err === "canceled") { if (my === token) finish(false); return; }
+        /* "not-allowed" before the first tap is the expected autoplay block: stay quiet. */
+        if (afterGesture || err !== "not-allowed") reportSilent("Fehler " + (err || "unbekannt"));
         finish(false);
       };
-      try {
-        if (synth.paused) synth.resume();
-        synth.speak(u);
-      } catch (e) { finish(false); return false; }
-      /* Watchdog: some engines never fire onend. */
-      poll = setInterval(function () {
-        if (my !== token) { clearInterval(poll); poll = null; return; }
-        var elapsed = Date.now() - started;
-        if ((!synth.speaking && !synth.pending && elapsed > 700) || elapsed > 20000) finish(true);
-      }, 300);
+      function go() {
+        delayTimer = null;
+        if (my !== token) return;
+        t0 = now();
+        try {
+          if (synth.paused) synth.resume();
+          synth.speak(u);
+        } catch (e) { reportSilent("Fehler " + (e && e.name ? e.name : "speak")); finish(false); return; }
+        /* Watchdog: some engines never fire onend; phones may take seconds to start. */
+        myPoll = poll = setInterval(function () {
+          if (my !== token || done) { clearInterval(myPoll); if (poll === myPoll) poll = null; return; }
+          var el = now() - t0, speaking = engineSpeaking();
+          if (speaking && unlockDone) markStarted();
+          if (el > CAP) { finish(true); return; }
+          if (!started) {
+            if (el > START_TIMEOUT) {
+              /* Never started. Before the first tap this is a blocked auto-play: reset quietly. No cancel: a slow engine may still speak. */
+              if (afterGesture) reportSilent("kein Start");
+              finish(false);
+            }
+            return;
+          }
+          quiet = speaking || engineBusy() ? 0 : quiet + 1;
+          if (quiet >= 2) finish(true);
+        }, 300);
+      }
+      var busy = engineBusy();
+      if (unlockU && !unlockDone && !prev) go();                 /* only the silent unlock is queued: queue behind it */
+      else if (inGesture && !everStarted) { if (busy || prev) cancelEngine(); go(); }  /* locked page: stay inside the tap */
+      else if (busy || prev) {                                   /* something is playing: cancel, speak a moment later */
+        cancelEngine();
+        delayTimer = setTimeout(go, RESTART_DELAY);
+      } else if (now() - lastCancel < RESTART_DELAY) delayTimer = setTimeout(go, RESTART_DELAY);
+      else go();                                                 /* idle: speak at once (keeps the gesture) */
       return true;
     }
 
@@ -499,13 +634,18 @@
       stopSeq();
       token++;
       if (poll) { clearInterval(poll); poll = null; }
-      try { if (synth) synth.cancel(); } catch (e) { /* ignore */ }
+      if (delayTimer) { clearTimeout(delayTimer); delayTimer = null; }
+      var own = !!current;
+      current = null; curStarted = false;
+      /* Do not cancel an idle engine (a cancel right before the next speak can swallow it) or the silent unlock. */
+      if (synth && (own || (engineBusy() && unlockDone))) cancelEngine();
       clearActive();
     }
     /* Play texts one after another. opts: onIndex(i), onstop(), slow */
     function sequence(texts, opts) {
       stop();
-      if (!synth) { checkNotice(true); if (opts.onstop) opts.onstop(); return; }
+      if (!synth) { checkNotice(true); reportSilent("keine Sprachausgabe"); if (opts.onstop) opts.onstop(); return; }
+      muteTip();
       var s = { i: 0, timer: null, onstop: opts.onstop };
       seq = s;
       function step() {
@@ -651,8 +791,8 @@
   /* ---------- layout skeleton ---------- */
   var els = {};
   var noticeHost = h("div", { class: "hy-notices" });
-  function showNotice(text) {
-    var n = h("div", { class: "hy-notice", role: "status" }, [h("span", { text: text })]);
+  function showNotice(text, detail) {
+    var n = h("div", { class: "hy-notice", role: "status" }, [h("span", {}, detail ? [text, h("br"), h("small", { text: detail })] : text)]);
     var x = h("button", { type: "button", class: "hy-btn hy-btn--ghost hy-notice__close", "aria-label": "Hinweis schließen", text: "×" });
     x.addEventListener("click", function () { if (n.parentNode) n.parentNode.removeChild(n); });
     n.appendChild(x);
@@ -727,7 +867,7 @@
     var head = h("header", { class: "hy-head" }, [
       h("div", { class: "hy-head__titles" }, [
         h("h1", { class: "hy-title", text: "Chinesisch für den Alltag" }),
-        h("p", { class: "hy-sub" }, [zhEl("span", "实用为王", "hy-sub__zh"), " – erst das, was man wirklich braucht."]),
+        h("p", { class: "hy-sub" }, [zhEl("span", "实用为王", "hy-sub__zh"), " ", pyEl("span", "shíyòng wéi wáng", "hy-sub__py"), " – erst das, was man wirklich braucht."]),
         els.stats
       ]),
       h("div", { class: "hy-head__tools" }, [
@@ -1151,7 +1291,8 @@
     }
     pt.fillers.forEach(function (f, i) {
       var b = h("button", { type: "button", class: "hy-fchip", "aria-pressed": i === 0 ? "true" : "false" }, [
-        zhEl("span", f.zh, "hy-fchip__zh"), h("span", { class: "hy-fchip__de", text: f.de })
+        h("span", { class: "hy-fchip__top" }, [zhEl("span", f.zh, "hy-fchip__zh"), " ", pyEl("span", f.py, "hy-fchip__py")]),
+        h("span", { class: "hy-fchip__de", text: f.de })
       ]);
       b.addEventListener("click", function () {
         Array.prototype.forEach.call(chips.children, function (c) { c.setAttribute("aria-pressed", c === b ? "true" : "false"); });
@@ -1253,7 +1394,7 @@
           ex ? exampleRow(ex) : null
         ]);
         cards.push(card);
-        if (ex) seqTexts.push({ zh: ex.zh, card: card });
+        if (ex) seqTexts.push({ zh: ex.zh, py: ex.py, card: card });
         grid.appendChild(card);
       });
       var allBtn = null;
@@ -1276,7 +1417,9 @@
           });
         });
       }
-      var row = h("p", { class: "hy-series" }, seqTexts.map(function (s) { return zhEl("span", s.zh); }));
+      var row = h("p", { class: "hy-series" }, seqTexts.map(function (s) {
+        return h("span", { class: "hy-series__item" }, [zhEl("span", s.zh), pyEl("span", s.py, "hy-series__py hy-py--keep")]);
+      }));
       addSection("hy-p-toene", "Die vier Töne (und der neutrale)", h("div", {}, [grid, seqTexts.length > 1 ? row : null]), allBtn);
     }
 
