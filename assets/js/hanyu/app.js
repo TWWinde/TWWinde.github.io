@@ -201,11 +201,245 @@
     return String(s || "").replace(/[\s，。？！、,.?!；;：:“”"'‘’（）()《》〈〉…—\-·~～]/g, "");
   }
 
+  /* ---------- typed answers (flashcards German -> Chinese) ---------- */
+
+  var CJK_CHAR = /[\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+  var KEY_DROP = /[^0-9a-z\u00c0-\u024f\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
+  function hasCJK(s) { return CJK_CHAR.test(String(s == null ? "" : s)); }
+  function nfkc(s) {
+    s = String(s == null ? "" : s);
+    try { if (s.normalize) s = s.normalize("NFKC"); } catch (e) { /* ignore */ }
+    return s;
+  }
+  /* Comparison key of a written answer: compatibility forms folded (full-width letters/digits -> ASCII),
+     Latin lowercased, whitespace and every punctuation mark (Chinese, Western, full-width) dropped. */
+  function answerKey(s) {
+    return nfkc(s).toLowerCase().replace(KEY_DROP, "");
+  }
+  /* Same, but remembers for every key character which original character it came from. */
+  function keyChars(s) {
+    s = nfc(s);
+    var key = [], from = [];
+    for (var i = 0; i < s.length; i++) {
+      var k = answerKey(s.charAt(i));
+      for (var j = 0; j < k.length; j++) { key.push(k.charAt(j)); from.push(i); }
+    }
+    return { text: s, key: key, from: from };
+  }
+
+  /* Edit script between a (answer) and b (expected), from a longest common subsequence.
+     ops: {op:"eq",a,b,ai,bi} | {op:"sub",a,b,ai,bi} | {op:"extra",a,ai} | {op:"missing",b,bi};
+     within a block of differences, substitutions are paired first. */
+  function diffSeq(a, b) {
+    var n = a.length, m = b.length, L = [], i, j;
+    for (i = 0; i <= n; i++) { L.push([]); for (j = 0; j <= m; j++) L[i].push(0); }
+    for (i = n - 1; i >= 0; i--) {
+      for (j = m - 1; j >= 0; j--) L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    }
+    var raw = [];
+    i = 0; j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && a[i] === b[j]) { raw.push({ op: "eq", a: a[i], b: b[j], ai: i, bi: j }); i++; j++; }
+      else if (j >= m || (i < n && L[i + 1][j] >= L[i][j + 1])) { raw.push({ op: "extra", a: a[i], ai: i }); i++; }
+      else { raw.push({ op: "missing", b: b[j], bi: j }); j++; }
+    }
+    var ops = [], counts = { eq: 0, sub: 0, extra: 0, missing: 0 }, k = 0;
+    while (k < raw.length) {
+      if (raw[k].op === "eq") { ops.push(raw[k]); counts.eq++; k++; continue; }
+      var ex = [], mi = [];
+      while (k < raw.length && raw[k].op !== "eq") { (raw[k].op === "extra" ? ex : mi).push(raw[k]); k++; }
+      var p = Math.min(ex.length, mi.length), q;
+      for (q = 0; q < p; q++) { ops.push({ op: "sub", a: ex[q].a, b: mi[q].b, ai: ex[q].ai, bi: mi[q].bi }); counts.sub++; }
+      for (q = p; q < ex.length; q++) { ops.push(ex[q]); counts.extra++; }
+      for (q = p; q < mi.length; q++) { ops.push(mi[q]); counts.missing++; }
+    }
+    counts.errors = counts.sub + counts.extra + counts.missing;
+    return { ops: ops, counts: counts };
+  }
+
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  function diffSummary(c, one, many) {
+    var parts = [];
+    if (c.sub) parts.push(plural(c.sub, one, many) + " falsch");
+    if (c.extra) parts.push(plural(c.extra, one, many) + " zu viel");
+    if (c.missing) parts.push(c.missing === 1 ? "1 fehlt" : c.missing + " fehlen");
+    return parts.join(", ");
+  }
+
+  /* Hanzi answer against the phrase's zh. */
+  function checkHanzi(input, zh) {
+    var a = answerKey(input).split(""), exp = keyChars(zh);
+    if (!a.length) return { empty: true, mode: "hanzi" };
+    var d = diffSeq(a, exp.key), c = d.counts;
+    var verdict = !c.errors ? "correct" : c.errors <= Math.max(1, Math.floor(exp.key.length / 5)) ? "close" : "wrong";
+    return {
+      empty: false, mode: "hanzi", verdict: verdict, ok: verdict === "correct",
+      ops: d.ops, counts: c, expected: exp, summary: c.errors ? diffSummary(c, "Zeichen", "Zeichen") : ""
+    };
+  }
+
+  /* Pinyin input: u: and v stand for ü; the "ɑ"/"ɡ" some IMEs produce count as a/g; full-width folded. */
+  function pinyinPrep(s) {
+    s = String(s == null ? "" : s).replace(/\u0251/g, "a").replace(/\u0261/g, "g");
+    s = nfkc(s);
+    return s.replace(/u:/g, "ü").replace(/U:/g, "Ü").replace(/v/g, "ü").replace(/V/g, "Ü");
+  }
+  /* Scan pinyin into plain lowercase letters (a–z, ü) plus tone information per letter index
+     (tone marks on a letter, tone digits 1–5/0 after a letter; 5 and 0 = neutral), and letter runs. */
+  function pinyinScan(s) {
+    s = pinyinPrep(s);
+    var letters = "", tone = [], runs = [], run = null, toneInfo = false, prevLetter = false;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charAt(i), m = TONE_MAP[c], base = (m ? m[0] : c).toLowerCase();
+      if (/[a-zü]/.test(base)) {
+        if (!run) { run = { text: "", start: letters.length }; runs.push(run); }
+        run.text += c;
+        letters += base;
+        tone.push(m ? m[1] : null);
+        if (m) toneInfo = true;
+        prevLetter = true;
+      } else {
+        if (/[0-5]/.test(c) && prevLetter) {
+          var t = c === "5" || c === "0" ? 0 : +c;
+          if (tone[letters.length - 1] === null) tone[letters.length - 1] = { digit: t };
+          else if (typeof tone[letters.length - 1] === "number") tone[letters.length - 1] = { digit: t, mark: tone[letters.length - 1] };
+          toneInfo = true;
+        }
+        if (run) { run.end = letters.length; run = null; }
+        prevLetter = false;
+      }
+    }
+    if (run) run.end = letters.length;
+    return { letters: letters, tone: tone, runs: runs, toneInfo: toneInfo };
+  }
+  /* Tone the learner gave for letters [st, en): a tone mark wins over a digit; null if none. */
+  function toneIn(scan, st, en) {
+    var digit = null;
+    for (var i = st; i < en; i++) {
+      var t = scan.tone[i];
+      if (typeof t === "number") return t;
+      if (t && typeof t === "object") { if (typeof t.mark === "number") return t.mark; digit = t.digit; }
+    }
+    return digit;
+  }
+  /* Expected syllables of a pinyin string: [{text, key, tone (0–4, null = not a syllable / not checked), erhua}] */
+  function pinyinUnits(py) {
+    var scan = pinyinScan(py), units = [];
+    scan.runs.forEach(function (r) {
+      var parts = segmentWord(r.text);
+      if (!parts) { units.push({ text: r.text, key: scan.letters.slice(r.start, r.end), tone: null, erhua: false }); return; }
+      parts.forEach(function (p) {
+        var key = plainSyl(p);
+        var erhua = key.length > 1 && key !== "er" && key.charAt(key.length - 1) === "r" && !SYLLABLES[key] && !!SYLLABLES[key.slice(0, -1)];
+        units.push({ text: p, key: key, tone: toneOf(p), erhua: erhua });
+      });
+    });
+    return units;
+  }
+  /* Mark syllables of 一 / 不 so that their citation tone is accepted besides the sandhi tone written in py. */
+  function sandhiTolerance(units, zh) {
+    var chars = String(zh || "").split("").filter(function (c) { return CJK_CHAR.test(c); }), ci = 0, ok = true;
+    var map = units.map(function (u) {
+      if (u.tone === null) return null;
+      var c = chars[ci++];
+      if (c === undefined) { ok = false; return null; }
+      if (u.erhua && chars[ci] === "儿") ci++;
+      return c;
+    });
+    if (!ok || ci !== chars.length) return units;
+    return units.map(function (u, i) {
+      var alt = map[i] === "一" ? 1 : map[i] === "不" ? 4 : null;
+      return alt !== null && u.tone !== alt ? { text: u.text, key: u.key, tone: u.tone, erhua: u.erhua, alt: alt } : u;
+    });
+  }
+  /* Spelling variant for erhua: nǎr may also be typed as na + er (nar3, na3r, na3 er). Dropping the r is
+     not accepted, consistent with the hanzi check where a missing 儿 counts as a missing character. */
+  function unitVariants(units) {
+    var out = [[]];
+    units.forEach(function (u) {
+      var opts = [[u]];
+      if (u.erhua) {
+        var baseText = u.text.slice(0, -1), base = { text: baseText, key: u.key.slice(0, -1), tone: u.tone, erhua: false, alt: u.alt };
+        opts.push([base, { text: "er", key: "er", tone: null, erhua: false }]);
+      }
+      var next = [];
+      out.forEach(function (prefix) { opts.forEach(function (o) { if (next.length < 64) next.push(prefix.concat(o)); }); });
+      out = next;
+    });
+    return out;
+  }
+  /* Learner syllables (for showing a wrong answer): every letter run segmented, unsegmentable runs kept whole. */
+  function answerSyllables(scan) {
+    var out = [];
+    scan.runs.forEach(function (r) {
+      var parts = segmentWord(r.text);
+      if (!parts) parts = [r.text];
+      var pos = r.start;
+      parts.forEach(function (p) {
+        var key = scan.letters.slice(pos, pos + p.length), t = toneIn(scan, pos, pos + p.length);
+        out.push({ key: key, text: t === null ? p : placeTone(p, t) });
+        pos += p.length;
+      });
+    });
+    return out;
+  }
+
+  /* Pinyin answer against the phrase's py (zh optional: enables the 一/不 sandhi tolerance). */
+  function checkPinyin(input, py, zh) {
+    var scan = pinyinScan(input);
+    if (!scan.letters) return { empty: true, mode: "pinyin" };
+    var units = sandhiTolerance(pinyinUnits(py), zh);
+    var variants = unitVariants(units), match = null;
+    for (var v = 0; v < variants.length && !match; v++) {
+      if (variants[v].map(function (u) { return u.key; }).join("") === scan.letters) match = variants[v];
+    }
+    if (match) {
+      var pos = 0, toneErrors = [], shown = [];
+      match.forEach(function (u, i) {
+        var got = toneIn(scan, pos, pos + u.key.length);
+        pos += u.key.length;
+        var bad = false;
+        if (scan.toneInfo && u.tone !== null) {
+          var g = got === null ? 0 : got;
+          bad = !(g === u.tone || (u.alt !== undefined && g === u.alt));
+          if (bad) toneErrors.push({ index: i, expected: placeTone(u.key, u.tone), got: placeTone(u.key, g) });
+        }
+        shown.push({ text: u.tone === null ? u.text : placeTone(u.key, got === null ? 0 : got), bad: bad });
+      });
+      if (!scan.toneInfo) return { empty: false, mode: "pinyin", verdict: "correct", ok: true, tonesChecked: false, toneErrors: [], syllables: shown, summary: "Töne nicht geprüft." };
+      if (!toneErrors.length) return { empty: false, mode: "pinyin", verdict: "correct", ok: true, tonesChecked: true, toneErrors: [], syllables: shown, summary: "Silben und Töne richtig." };
+      return {
+        empty: false, mode: "pinyin", verdict: "close", ok: false, tonesChecked: true, toneErrors: toneErrors, syllables: shown,
+        summary: "Silben richtig, Töne an " + (toneErrors.length === 1 ? "1 Stelle" : toneErrors.length + " Stellen") + " falsch."
+      };
+    }
+    var expLetters = units.map(function (u) { return u.key; }).join("");
+    var letterDiff = diffSeq(scan.letters.split(""), expLetters.split(""));
+    var mine = answerSyllables(scan);
+    var d = diffSeq(mine.map(function (x) { return x.key; }), units.map(function (u) { return u.key; }));
+    var close = letterDiff.counts.errors <= Math.max(1, Math.floor(expLetters.length / 8));
+    d.ops.forEach(function (o) { if (o.ai !== undefined) o.text = mine[o.ai].text; });
+    return {
+      empty: false, mode: "pinyin", verdict: close ? "close" : "wrong", ok: false, tonesChecked: false, toneErrors: [],
+      ops: d.ops, counts: d.counts, letterErrors: letterDiff.counts.errors,
+      summary: d.counts.errors ? diffSummary(d.counts, "Silbe", "Silben") + "." : "Schreibweise weicht ab."
+    };
+  }
+
+  /* Typed answer for a phrase {zh, py}: hanzi if the input contains Chinese characters, else pinyin. */
+  function checkAnswer(input, phrase) {
+    phrase = phrase || {};
+    if (hasCJK(input)) return checkHanzi(input, phrase.zh || "");
+    return checkPinyin(input, phrase.py || "", phrase.zh || "");
+  }
+
   var pure = {
     stripTones: stripTones, toneOf: toneOf, placeTone: placeTone, toneVariants: toneVariants,
     segmentWord: segmentWord, pinyinTokens: pinyinTokens, syllableCount: syllableCount,
     normalize: normalize, numberToChinese: numberToChinese, INTERVALS: INTERVALS,
-    dayNumber: dayNumber, leitnerNext: leitnerNext, isDue: isDue, stripPunct: stripPunct
+    dayNumber: dayNumber, leitnerNext: leitnerNext, isDue: isDue, stripPunct: stripPunct,
+    hasCJK: hasCJK, answerKey: answerKey, diffSeq: diffSeq, pinyinScan: pinyinScan, pinyinUnits: pinyinUnits,
+    checkHanzi: checkHanzi, checkPinyin: checkPinyin, checkAnswer: checkAnswer
   };
   if (typeof module !== "undefined" && module.exports) module.exports = pure;
   if (typeof document === "undefined") return;
@@ -222,6 +456,9 @@
   var MODES = ["karteikarten", "auswahl", "hoeren", "satzbau", "toene"];
   var REDUCED = false;
   try { REDUCED = global.matchMedia && global.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch (e) { /* ignore */ }
+  /* mouse + hardware keyboard: the flashcard answer field may take focus (touch devices: no, it would pop up the keyboard) */
+  var FINE_POINTER = false;
+  try { FINE_POINTER = !!(global.matchMedia && global.matchMedia("(hover: hover) and (pointer: fine)").matches); } catch (e) { /* ignore */ }
 
   /* ---------- small DOM helpers ---------- */
   function append(el, kids) {
@@ -1755,24 +1992,35 @@
   var RENDER = {
     karteikarten: function (p, stage, api, s) {
       var flipped = false;
+      var graded = false;      /* the card's result is recorded (self-rated or typed check) – never count it twice */
+      var typed = null;        /* typed-answer state, German -> Chinese only (see answerArea) */
+      var cardEl = null, backEl = null, actionsEl = null;
       function draw() {
         clear(stage);
         var dir = state.fcDir;
         var front = dir === "de"
           ? h("div", { class: "hy-flash__face" }, [h("p", { class: "hy-flash__hint", text: "Wie sagt man das auf Chinesisch?" }), h("p", { class: "hy-flash__de", text: p.de })])
           : h("div", { class: "hy-flash__face" }, [h("p", { class: "hy-flash__hint", text: "Was bedeutet das?" }), zhEl("p", p.zh, "hy-flash__zh"), pyEl("p", p.py), audioPair(p.zh)]);
+        /* typed answer: on the front before flipping, and kept (read-only, with the verdict) once checked */
+        if (dir === "de" && (!flipped || (typed && typed.checked))) front.appendChild(answerArea().box);
         var back = dir === "de"
           ? h("div", { class: "hy-flash__back" }, [zhEl("p", p.zh, "hy-flash__zh"), pyEl("p", p.py), audioPair(p.zh)])
           : h("div", { class: "hy-flash__back" }, [h("p", { class: "hy-flash__de", text: p.de }), p.lit ? h("p", { class: "hy-lit", text: "Wörtlich: " + p.lit }) : null]);
         back.hidden = !flipped;
         var card = h("div", { class: "hy-card hy-flash" + (flipped ? " is-flipped" : "") }, [front, back]);
         card.addEventListener("click", function (e) {
-          if (e.target.closest && e.target.closest("button")) return;
+          if (e.target.closest && e.target.closest("button, .hy-answer")) return;
           if (!flipped) flip();
         });
         var actions = h("div", { class: "hy-flash__actions" });
+        cardEl = card; backEl = back; actionsEl = actions;
+        if (graded) {
+          append(stage, [card, actions]);
+          afterCheckActions(actions);   /* after insertion: it focuses "Weiter" */
+          return actions;
+        }
         if (!flipped) {
-          var fb = h("button", { type: "button", class: "hy-btn hy-btn--primary", "data-autofocus": "1" }, ["Umdrehen ", h("kbd", { text: "Leertaste" })]);
+          var fb = h("button", { type: "button", class: "hy-btn hy-btn--primary", "data-autofocus": FINE_POINTER && dir === "de" ? null : "1" }, ["Umdrehen ", h("kbd", { text: "Leertaste" })]);
           fb.addEventListener("click", flip);
           actions.appendChild(fb);
         } else {
@@ -1793,12 +2041,165 @@
         if (f) { try { f.focus({ preventScroll: true }); } catch (e) { f.focus(); } }
       }
       function grade(ok) {
+        if (graded) return;
+        graded = true;
         review(p, ok, true);
         api.result(ok, p);
         api.next();
       }
+
+      /* ---- typed answer (German -> Chinese) ---- */
+      function answerArea() {
+        if (typed) return typed;
+        var id = "hy-answer-" + s.i;
+        var input = h("input", {
+          type: "text", id: id, class: "hy-input hy-answer__input", lang: "zh-CN", placeholder: "汉字 (hànzì) oder Pinyin",
+          autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "done",
+          "aria-describedby": id + "-hint", "data-autofocus": FINE_POINTER ? "1" : null
+        });
+        var btn = h("button", { type: "button", class: "hy-btn hy-answer__check", text: "Prüfen" });
+        var status = h("div", { class: "hy-answer__status", role: "status", "aria-live": "polite" });
+        var detail = h("div", { class: "hy-answer__detail" });
+        var box = h("div", { class: "hy-answer" }, [
+          h("label", { class: "hy-label hy-answer__label", for: id, text: "Ihre Antwort auf Chinesisch" }),
+          h("div", { class: "hy-answer__row" }, [input, btn]),
+          h("p", { class: "hy-answer__hint", id: id + "-hint", text: "Schriftzeichen oder Pinyin, Töne freiwillig (nǐ hǎo oder ni3 hao3). Eine chinesische Tastatur lässt sich in den Einstellungen Ihres Geräts hinzufügen." }),
+          status, detail
+        ]);
+        typed = { box: box, input: input, btn: btn, status: status, detail: detail, checked: false, composing: false, res: null, before: null };
+        input.addEventListener("compositionstart", function () { typed.composing = true; });
+        input.addEventListener("compositionend", function () { typed.composing = false; });
+        input.addEventListener("keydown", function (e) {
+          if (e.isComposing || e.keyCode === 229 || typed.composing) return;   /* Enter that confirms an IME candidate */
+          if (e.key === "Enter") { e.preventDefault(); check(); }
+          else if (FINE_POINTER && (e.key === " " || e.key === "Spacebar") && !input.value && !flipped) { e.preventDefault(); flip(); }
+        });
+        input.addEventListener("input", function () {
+          if (!typed.checked && typed.status.firstChild) { clear(typed.status); typed.status.className = "hy-answer__status"; }
+        });
+        btn.addEventListener("click", check);
+        return typed;
+      }
+      function check() {
+        var t = typed;
+        if (!t || t.checked || graded || flipped) return;
+        var res = checkAnswer(t.input.value, p);
+        if (res.empty) {
+          t.status.className = "hy-answer__status is-hint";
+          clear(t.status);
+          t.status.appendChild(document.createTextNode("Bitte geben Sie zuerst eine Antwort ein – oder drehen Sie die Karte ohne Eingabe um."));
+          try { t.input.focus(); } catch (e) { /* ignore */ }
+          return;
+        }
+        t.checked = true; t.res = res;
+        t.input.readOnly = true;
+        t.input.setAttribute("aria-readonly", "true");
+        t.btn.hidden = true;
+        /* record now (correct -> "Gewusst", otherwise "Nicht gewusst"); keep what we need to undo it once */
+        t.before = { box: state.box[p.id] ? { b: state.box[p.id].b, d: state.box[p.id].d } : null, seen: state.seen[p.id], learned: state.learned[p.id] };
+        graded = true;
+        review(p, res.ok, true);
+        api.result(res.ok, p);
+        t.recorded = res.ok;
+        showVerdict(t, res);
+        t.detail.appendChild(diffView(res));
+        flipped = true;
+        backEl.hidden = false;
+        cardEl.classList.add("is-flipped");
+        clear(actionsEl);
+        afterCheckActions(actionsEl);
+        Speech.speak(p.zh, { btn: backEl.querySelector(".hy-play") });
+      }
+      function showVerdict(t, res) {
+        var head = res.verdict === "correct" ? "Richtig!" : res.verdict === "close" ? "Fast richtig." : "Leider falsch.";
+        clear(t.status);
+        t.status.className = "hy-answer__status " + (res.ok ? "is-ok" : "is-bad");
+        append(t.status, [h("strong", { text: head }), res.summary ? " " + res.summary : "",
+          " ", h("span", { class: "hy-answer__counted", text: res.ok ? "Als „Gewusst“ gezählt." : "Als „Nicht gewusst“ gezählt." })]);
+      }
+      function afterCheckActions(actions) {
+        var t = typed;
+        if (t && t.checked && !t.recorded) {
+          var over = h("button", { type: "button", class: "hy-btn hy-btn--small hy-btn--ghost hy-answer__override", text: "Ich wusste es trotzdem" });
+          over.addEventListener("click", function () {
+            if (t.recorded) return;
+            t.recorded = true;
+            /* undo the "Nicht gewusst" record, then count it as "Gewusst" */
+            if (t.before.box) state.box[p.id] = t.before.box; else delete state.box[p.id];
+            if (t.before.seen) state.seen[p.id] = t.before.seen; else delete state.seen[p.id];
+            if (t.before.learned) state.learned[p.id] = t.before.learned; else delete state.learned[p.id];
+            review(p, true, true);
+            var mi = s.mistakes.lastIndexOf(p);
+            if (mi >= 0) s.mistakes.splice(mi, 1);
+            s.score++;
+            var counted = t.status.querySelector(".hy-answer__counted");
+            if (counted) counted.textContent = "Doch als „Gewusst“ gezählt.";
+            if (over.parentNode) over.parentNode.removeChild(over);
+            var nx = actions.querySelector(".hy-next");
+            if (nx) { try { nx.focus({ preventScroll: true }); } catch (e) { nx.focus(); } }
+          });
+          actions.appendChild(over);
+        }
+        api.nextButton(actions);
+      }
+      function diffView(res) {
+        var box = h("div", { class: "hy-diff" });
+        if (res.mode === "hanzi" && res.verdict !== "correct") {
+          var mine = h("p", { class: "hy-diff__line hy-diff__mine hy-zh", lang: "zh-Hans" });
+          res.ops.forEach(function (o) {
+            if (o.op === "eq") mine.appendChild(document.createTextNode(o.a));
+            else if (o.op === "sub") mine.appendChild(h("span", { class: "hy-diff__ch is-wrong", title: "falsch", text: o.a }));
+            else if (o.op === "extra") mine.appendChild(h("span", { class: "hy-diff__ch is-extra", title: "zu viel", text: o.a }));
+            else mine.appendChild(h("span", { class: "hy-diff__ch is-missing", title: "fehlt", "aria-label": "fehlt", text: "＿" }));
+          });
+          /* correct sentence (original punctuation kept), characters the answer lacked or got wrong underlined */
+          var fix = {};
+          res.ops.forEach(function (o) { if (o.op === "sub" || o.op === "missing") fix[res.expected.from[o.bi]] = 1; });
+          var right = h("div", { class: "hy-diff__line hy-diff__right hy-zh", lang: "zh-Hans" }), txt = res.expected.text, buf = "";
+          for (var i = 0; i < txt.length; i++) {
+            if (fix[i]) { if (buf) { right.appendChild(document.createTextNode(buf)); buf = ""; } right.appendChild(h("span", { class: "hy-diff__ch is-fix", text: txt.charAt(i) })); }
+            else buf += txt.charAt(i);
+          }
+          if (buf) right.appendChild(document.createTextNode(buf));
+          right.appendChild(pyEl("p", p.py, "hy-diff__py"));   /* pinyin directly under the marked characters */
+          append(box, [
+            h("div", { class: "hy-diff__row" }, [h("span", { class: "hy-diff__label", text: "Ihre Antwort" }), mine]),
+            h("div", { class: "hy-diff__row" }, [h("span", { class: "hy-diff__label", text: "Richtig" }), right])
+          ]);
+          return box;
+        }
+        if (res.mode === "pinyin" && (res.toneErrors.length || res.ops)) {
+          var line = h("p", { class: "hy-diff__line hy-diff__mine hy-diff__pyline" }), tones = null;
+          if (res.toneErrors.length) {
+            res.syllables.forEach(function (x, i) {
+              if (i) line.appendChild(document.createTextNode(" "));
+              line.appendChild(x.bad ? h("span", { class: "hy-diff__ch is-tone", title: "falscher Ton", text: x.text }) : document.createTextNode(x.text));
+            });
+            tones = h("p", { class: "hy-diff__note" }, ["Richtige Töne: "]);
+            res.toneErrors.forEach(function (te, i) {
+              append(tones, [i ? ", " : "", h("strong", { text: te.expected }), " statt " + te.got]);
+            });
+          } else {
+            res.ops.forEach(function (o, i) {
+              if (i) line.appendChild(document.createTextNode(" "));
+              if (o.op === "eq") line.appendChild(document.createTextNode(o.text));
+              else if (o.op === "sub") line.appendChild(h("span", { class: "hy-diff__ch is-wrong", title: "falsch", text: o.text }));
+              else if (o.op === "extra") line.appendChild(h("span", { class: "hy-diff__ch is-extra", title: "zu viel", text: o.text }));
+              else line.appendChild(h("span", { class: "hy-diff__ch is-missing", title: "fehlt", "aria-label": "fehlt", text: "＿" }));
+            });
+          }
+          append(box, [
+            h("div", { class: "hy-diff__row" }, [h("span", { class: "hy-diff__label", text: "Ihre Antwort" }), line, tones || null]),
+            h("div", { class: "hy-diff__row" }, [h("span", { class: "hy-diff__label", text: "Richtig" }), pyEl("p", p.py, "hy-diff__py hy-py--keep"), zhEl("p", p.zh, "hy-diff__line")])
+          ]);
+          return box;
+        }
+        return box;   /* correct: the card's answer side says it all */
+      }
+
       s.redraw = function () { draw(); };
       s.onKey = function (e) {
+        if (graded) return;
         if (e.key === " " || e.key === "Spacebar") {
           if (!flipped) { e.preventDefault(); flip(); }
         } else if (flipped && (e.key === "1" || e.key === "ArrowLeft")) { e.preventDefault(); grade(false); }

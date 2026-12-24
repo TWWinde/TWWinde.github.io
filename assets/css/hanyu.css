@@ -441,6 +441,40 @@ html[data-theme="dark"] .hy .hy-fav[aria-pressed="true"] { color: #fbbf24; borde
 .hy .hy-tile--build { background: var(--hy-surface); min-width: 3.6rem; }
 .hy .hy-tile--build .hy-tile__zh { font-size: 1.45rem; }
 
+/* flashcards German -> Chinese: typed answer + check */
+.hy-answer { width: 100%; max-width: 34rem; margin: 0.4rem auto 0; text-align: left; cursor: default; }
+.hy .hy-answer__label { margin-bottom: 0.3rem; }
+.hy-answer__row { display: flex; gap: 0.5rem; align-items: stretch; }
+.hy .hy-answer__input {
+  flex: 1 1 auto; min-width: 0; width: auto; box-sizing: border-box; min-height: 46px;
+  font-size: max(16px, 1.05rem); font-family: var(--hy-sans), var(--hy-cjk);
+}
+.hy .hy-answer__input[readonly] { background: var(--hy-muted); color: var(--hy-text); -webkit-text-fill-color: var(--hy-text); opacity: 1; }
+.hy .hy-answer__check { flex: none; min-height: 46px; min-width: 6.5rem; }
+.hy-answer__hint { margin-top: 0.35rem !important; font-size: 0.8rem; line-height: 1.45; color: var(--hy-text-muted); }
+.hy-answer__status { margin-top: 0.6rem; padding: 0.55rem 0.8rem; font-size: 0.92rem; line-height: 1.5; border-radius: 10px; border: 1px solid transparent; }
+.hy-answer__status:empty { margin: 0; padding: 0; border: 0; }
+.hy-answer__status.is-ok { color: var(--hy-good); background: var(--hy-good-soft); border-color: var(--hy-good); }
+.hy-answer__status.is-bad { color: var(--hy-bad); background: var(--hy-bad-soft); border-color: var(--hy-bad); }
+.hy-answer__status.is-hint { color: var(--hy-text-muted); background: var(--hy-muted); border-color: var(--hy-border); }
+.hy-answer__counted { display: inline-block; font-size: 0.84rem; opacity: 0.85; }
+.hy-diff { display: grid; gap: 0.5rem; margin-top: 0.6rem; padding: 0.7rem 0.8rem; background: var(--hy-muted); border-radius: 10px; }
+.hy-diff:empty { display: none; }
+.hy-diff__row { display: grid; gap: 0.1rem; min-width: 0; }
+.hy-diff__label { font-size: 0.74rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--hy-text-muted); }
+.hy-diff__line { font-size: 1.35rem; line-height: 1.5; color: var(--hy-text); overflow-wrap: anywhere; }
+.hy-diff__pyline { font-size: 1.05rem; }
+.hy .hy-diff__py { margin-top: 0.1rem !important; font-family: var(--hy-sans); font-size: 1rem; letter-spacing: 0; line-height: 1.4; }
+.hy-diff__ch { padding: 0 0.06em; border-radius: 3px; }
+.hy-diff__ch.is-wrong { color: var(--hy-bad); background: var(--hy-bad-soft); text-decoration: line-through; text-decoration-thickness: 2px; }
+.hy-diff__ch.is-extra { color: var(--hy-bad); text-decoration: line-through wavy; text-decoration-thickness: 1px; opacity: 0.8; }
+.hy-diff__ch.is-tone { color: var(--hy-bad); background: var(--hy-bad-soft); text-decoration: underline wavy; text-decoration-thickness: 1.5px; text-underline-offset: 0.22em; }
+.hy-diff__note { font-size: 0.86rem; color: var(--hy-text-muted); }
+.hy-diff__note strong { color: var(--hy-text); }
+.hy-diff__ch.is-missing { color: var(--hy-bad); border-bottom: 2px dashed var(--hy-bad); }
+.hy-diff__ch.is-fix { color: var(--hy-good); background: var(--hy-good-soft); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.18em; }
+.hy .hy-answer__override { white-space: normal; }
+
 .hy-result { text-align: center; padding: 1.5rem; }
 .hy-result__score { font-size: 1.15rem; }
 .hy-result__score strong { font-family: var(--hy-serif); font-size: 2.2rem; color: var(--hy-accent); display: block; }
@@ -508,6 +542,7 @@ html[data-theme="dark"] .hy .hy-fav[aria-pressed="true"] { color: #fbbf24; borde
 }
 @media (max-width: 360px) {
   .hy-pair__halves { grid-template-columns: minmax(0, 1fr); }
+  .hy .hy-answer__check { min-width: 0; padding: 0 0.8rem; }
   .hy .hy-tab { font-size: 0.62rem; }
 }
 
