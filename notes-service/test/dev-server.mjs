@@ -1,13 +1,16 @@
 // Local preview without Jekyll or Cloudflare:
 //   - Worker on http://localhost:8787 backed by an in-memory fake GitHub
 //   - notes page on http://localhost:4000/notes/ (uses the live site CSS for the theme)
-// Prints a ready-to-open URL that already carries a session token.
+//   - Chinese-learning page on http://localhost:4000/chinesisch/
+// Prints ready-to-open URLs that already carry a session token or an invite code.
+// Does not depend on the working directory: every path is resolved from this file.
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { installFakeGitHub, testEnv } from "./fake-github.mjs";
 import worker, { utf8ToB64 } from "../worker.js";
+import { buildContent, contentStats, DEFAULT_SRC } from "../hanyu-content.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const site = path.resolve(here, "../..");
@@ -60,7 +63,45 @@ Bad TeX: $\frac{1}{$
   sha: "3".repeat(40),
 });
 
+// Chinese-learning content: built from the private sources when they are on this machine.
+const HANYU_FALLBACK = {
+  scenarios: [
+    {
+      id: "begruessung",
+      icon: "👋",
+      title: "Begrüßen (Beispiel)",
+      zh: "打招呼",
+      py: "dǎ zhāohu",
+      intro: "Kleiner eingebauter Beispielinhalt: die echten Daten liegen nicht auf diesem Rechner.",
+      phrases: [
+        { id: "begruessung-01", zh: "你好！", py: "Nǐ hǎo!", de: "Hallo! / Guten Tag!", words: [{ zh: "你", py: "nǐ", de: "du" }, { zh: "好", py: "hǎo", de: "gut" }] },
+        { id: "begruessung-02", zh: "谢谢！", py: "Xièxie!", de: "Danke!" },
+      ],
+    },
+  ],
+  patterns: [],
+  pronunciation: null,
+};
+let hanyuContent = HANYU_FALLBACK;
+let hanyuSource = "built-in sample";
+if (fs.existsSync(DEFAULT_SRC)) {
+  try {
+    hanyuContent = buildContent(DEFAULT_SRC);
+    hanyuSource = DEFAULT_SRC;
+  } catch (err) {
+    console.warn(`Could not build the hanyu content from ${DEFAULT_SRC} (${err.message}); using the built-in sample.`);
+  }
+}
+gh.files.set(".hanyu/content.json", { content: utf8ToB64(JSON.stringify(hanyuContent)), sha: "4".repeat(40) });
+
 const env = { ...testEnv, ALLOWED_ORIGINS: "http://localhost:4000,http://127.0.0.1:4000" };
+
+function exitOnListenError(port) {
+  return (err) => {
+    console.error(err.code === "EADDRINUSE" ? `Port ${port} is already in use.` : String(err));
+    process.exit(1);
+  };
+}
 
 http
   .createServer(async (req, res) => {
@@ -76,15 +117,20 @@ http
     res.writeHead(r.status, Object.fromEntries(r.headers));
     res.end(Buffer.from(await r.arrayBuffer()));
   })
+  .on("error", exitOnListenError(8787))
   .listen(8787);
 
+// Read at request time, so pages edited (or created) while the server runs are picked up.
+// null when the page does not exist.
 function renderPage(file, title) {
-  const src = fs.readFileSync(path.join(site, "_pages", file), "utf8").replace(/^---[\s\S]*?---\n/, "");
+  const full = path.join(site, "_pages", file);
+  if (!fs.existsSync(full)) return null;
+  const src = fs.readFileSync(full, "utf8").replace(/^---[\s\S]*?---\r?\n/, "");
   const content = src
-    .replace("{% include base_path %}", "")
-    .replace(/\{\{ base_path \}\}/g, "")
-    .replace(/\{\{ site\.time[^}]*\}\}/g, String(Date.now()))
-    .replace("{{ site.notes_api }}", "http://localhost:8787");
+    .replace(/\{%-?\s*include base_path\s*-?%\}/g, "")
+    .replace(/\{\{\s*base_path\s*\}\}/g, "")
+    .replace(/\{\{\s*site\.time[^}]*\}\}/g, String(Date.now()))
+    .replace(/\{\{\s*site\.notes_api\s*\}\}/g, "http://localhost:8787");
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title} (dev)</title>
@@ -94,28 +140,66 @@ function renderPage(file, title) {
 ${content}</body></html>`;
 }
 
-const types = { ".js": "text/javascript", ".css": "text/css" };
+const types = { ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" };
+const pages = {
+  "/notes/": ["notes.html", "Notebook"],
+  "/notes": ["notes.html", "Notebook"],
+  "/notes/share/": ["notes-share.html", "Shared note"],
+  "/chinesisch/": ["chinesisch.html", "Chinesisch lernen"],
+  "/chinesisch": ["chinesisch.html", "Chinesisch lernen"],
+};
+const assetRes = [/^\/assets\/(js|css)\/notes[\w-]*\.(js|css)$/, /^\/assets\/js\/hanyu\/[\w-]+\.js$/, /^\/assets\/css\/hanyu\.css$/];
 http
   .createServer((req, res) => {
-    const url = new URL(req.url, "http://localhost:4000");
-    if (url.pathname === "/notes/" || url.pathname === "/notes") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      return res.end(renderPage("notes.html", "Notebook"));
+    try {
+      const url = new URL(req.url, "http://localhost:4000");
+      if (Object.hasOwn(pages, url.pathname)) {
+        const html = renderPage(...pages[url.pathname]);
+        if (html === null) return res.writeHead(404).end("page not found");
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        return res.end(html);
+      }
+      if (assetRes.some((re) => re.test(url.pathname))) {
+        const file = path.join(site, url.pathname);
+        if (!fs.existsSync(file)) return res.writeHead(404).end("not found");
+        res.writeHead(200, { "Content-Type": types[path.extname(url.pathname)], "Cache-Control": "no-store" });
+        return res.end(fs.readFileSync(file));
+      }
+      res.writeHead(404).end("not found");
+    } catch (err) {
+      console.error(err);
+      if (!res.headersSent) res.writeHead(500);
+      res.end("dev server error");
     }
-    if (url.pathname === "/notes/share/") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      return res.end(renderPage("notes-share.html", "Shared note"));
-    }
-    if (/^\/assets\/(js|css)\/notes[\w-]*\.(js|css)$/.test(url.pathname)) {
-      res.writeHead(200, { "Content-Type": types[path.extname(url.pathname)] });
-      return res.end(fs.readFileSync(path.join(site, url.pathname)));
-    }
-    res.writeHead(404).end("not found");
   })
+  .on("error", exitOnListenError(4000))
   .listen(4000);
 
 // Mint a session the same way the OAuth callback would.
 const start = await worker.fetch(new Request("http://localhost:8787/auth/login?return=http://localhost:4000/notes/"), env);
 const state = new URL(start.headers.get("Location")).searchParams.get("state");
 const cb = await worker.fetch(new Request(`http://localhost:8787/auth/callback?code=good&state=${state}`), env);
-console.log("Open:", cb.headers.get("Location"));
+const notesUrl = cb.headers.get("Location");
+const ownerToken = notesUrl.split("#nb_token=")[1];
+
+// Two invites through the real API: one active, one revoked.
+const owner = (p, init = {}) =>
+  worker.fetch(new Request("http://localhost:8787" + p, { ...init, headers: { Authorization: "Bearer " + ownerToken, "Content-Type": "application/json" } }), env);
+async function makeInvite(name) {
+  const res = await owner("/hanyu/invites", { method: "POST", body: JSON.stringify({ name }) });
+  if (res.status !== 201) throw new Error(`creating the dev invite failed: ${res.status} ${await res.text()}`);
+  return (await res.json()).invite;
+}
+const guest = await makeInvite("Testgast");
+const revoked = await makeInvite("Widerrufener Gast");
+await owner("/hanyu/invites/" + revoked.id, { method: "DELETE" });
+
+const s = contentStats(hanyuContent);
+const page = "http://localhost:4000/chinesisch/";
+console.log("Open:", notesUrl);
+console.log(`Hanyu content: ${hanyuSource} (${s.scenarios} scenarios, ${s.phrases} phrases, ${s.patterns} patterns)`);
+console.log("Guest link:  ", `${page}?invite=${guest.code}`);
+console.log("Revoked link:", `${page}?invite=${revoked.code}`);
+console.log("Owner link:  ", `${page}#nb_token=${ownerToken}`);
+console.log("Guest code:  ", guest.code);
+console.log("Revoked code:", revoked.code);

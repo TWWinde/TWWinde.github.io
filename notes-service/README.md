@@ -35,6 +35,31 @@ Cloudflare Worker (本目录 worker.js)
 - 图片:分享页只能取到这篇笔记正文里引用的图片(`GET /public/image`,路径由 Worker 按笔记所在目录解析),仓库里其他图片取不到。
 - 分享页带 `noindex`,并且不在站点地图里。
 
+## 中文学习页(邀请链接)/ Chinese-learning page (invite links)
+
+- 页面 `https://twwinde.github.io/chinesisch/` 本身是公开的空壳,学习内容不在公开仓库里:页面带着凭证向 Worker 取内容。能取到内容的只有两种人:**你自己**(笔记本的会话令牌,同一个 `nb_token`)和**拿到个人邀请链接的人**。
+- 邀请链接形如 `https://twwinde.github.io/chinesisch/?invite=<code>`,`<code>` = `<id>.<签名>`:`id` 是 8 字节随机数,签名是 `HMAC-SHA256(SESSION_SECRET, "hanyu-invite:v1:" + id)` 的前 16 字节(base64url)。服务器不保存 code,随时能从 id 重新算出来,所以管理面板里可以再次复制链接。链接本身就是凭证,转发给谁谁就能用。
+- 管理:用自己账号打开页面(页面里"Anmeldung für den Betreiber"),点 **Einladungen verwalten** 新建、复制、撤销、删除邀请。撤销后链接失效(Worker 有约 20 秒缓存);对已撤销的再点删除才会把记录删掉,删掉的链接同样无效。最多 200 条记录。
+- 接口(都要 `Authorization: Bearer …`,响应都带 `Cache-Control: no-store` 和 `X-Robots-Tag: noindex, nofollow`):
+
+  | 路由 | 谁能用 | 作用 |
+  |---|---|---|
+  | `GET /hanyu/content[?have=<version>]` | 你或有效邀请 | 内容 + 版本;`have` 等于当前版本时只回 `unchanged: true`。401 = 无效凭证,403 = 已撤销,503 = 内容文件不存在 |
+  | `GET /hanyu/invites` | 只有你 | 邀请列表(新的在前,有效的带 code) |
+  | `POST /hanyu/invites` | 只有你 | `{ name }`(1–60 字符)→ 新邀请 |
+  | `DELETE /hanyu/invites/<id>` | 只有你 | 第一次撤销,第二次删除记录 |
+
+- 数据都在私有笔记仓库的 `.hanyu/` 里(点开头的路径,笔记接口和分享接口都读不到):`.hanyu/invites.json` 是邀请登记表(只记 id、名字、时间、是否撤销),`.hanyu/content.json` 是学习内容,它的 git blob sha 就是内容版本。源文件在 `.hanyu/src/`(`data-alltag.js`、`data-unterwegs.js`、`data-extras.js`)。
+- 改了内容后重新生成并发布:
+
+  ```bash
+  cd notes-service && node hanyu-content.mjs
+  ```
+
+  然后在笔记仓库(`~/Documents/notes`)提交并推送 `.hanyu/`。Worker 最迟约 2 分钟后发出新版本,页面会自动更新本地缓存。参数可改:`node hanyu-content.mjs <源目录> <输出文件>`。
+- 换 `SESSION_SECRET` 会让**所有邀请链接**同时失效(笔记本会话也一样);只想全部下线笔记本会话时改 `SESSION_VERSION` 即可,邀请链接不受影响。
+- 上线不需要新密钥,也不用改 `wrangler.toml`:页面和笔记本在同一个来源(`twwinde.github.io`),已经在允许列表里;部署新版 Worker 即可。
+
 ## 一次性部署(约 15 分钟)
 
 ### 1. 建私有笔记仓库
@@ -105,7 +130,7 @@ cd notes-service && npm test
 cd notes-service && npm run dev
 ```
 
-`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。
+`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。中文学习页在 `http://localhost:4000/chinesisch/`:启动时会打印三个地址(有效邀请、已撤销邀请、你自己登录),内容在本机有 `~/Documents/notes/.hanyu/src` 时从那里生成,否则用一个很小的内置示例。
 
 ## 配置项
 
@@ -117,6 +142,7 @@ cd notes-service && npm run dev
 | `ALLOWED_ORIGINS` | wrangler.toml | 额外允许调用 API 的来源(本地 Jekyll 等) |
 | `SESSION_DAYS` / `SESSION_VERSION` | wrangler.toml | 会话有效期 / 全部下线开关 |
 | `SHARE_CACHE_SECONDS` | wrangler.toml(可选) | 分享内容的缓存秒数,默认 20;0 为不缓存 |
+| `HANYU_CACHE_SECONDS` / `HANYU_CONTENT_CACHE_SECONDS` | wrangler.toml(可选) | 邀请登记表 / 学习内容的缓存秒数,默认 20 / 120;0 为不缓存 |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | secret | OAuth App |
 | `GITHUB_TOKEN` | secret | 只对 `TWWinde/notes` 有 Contents 读写权限的细粒度令牌 |
 | `SESSION_SECRET` | secret | 会话签名密钥,≥32 字符 |

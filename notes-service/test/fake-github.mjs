@@ -83,4 +83,6 @@ export const testEnv = {
   SESSION_DAYS: "30",
   SESSION_VERSION: "1",
   SHARE_CACHE_SECONDS: "0", // tests want to see every change at once; the cache has its own test
+  HANYU_CACHE_SECONDS: "0",
+  HANYU_CONTENT_CACHE_SECONDS: "0",
 };

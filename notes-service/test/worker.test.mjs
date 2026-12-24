@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { installFakeGitHub, testEnv as env } from "./fake-github.mjs";
-import worker, { checkPath, checkFolder, checkImagePath, noteImagePaths, resolveRelativeImage, utf8ToB64, b64ToUtf8 } from "../worker.js";
+import worker, { checkPath, checkFolder, checkImagePath, cleanInviteName, noteImagePaths, resolveRelativeImage, utf8ToB64, b64ToUtf8 } from "../worker.js";
 
 const gh = installFakeGitHub();
 const W = "https://nb.example.workers.dev";
@@ -391,4 +392,323 @@ test("repeat views are served from the cache; stopping a share clears it", async
   );
   assert.equal(stop.status, 200);
   assert.equal((await view(id)).status, 404);
+});
+
+/* -------------------------------------------------------------- hanyu page */
+
+const LOCAL = "http://localhost:4000";
+const CODE_RE = /^[A-Za-z0-9_-]{11}\.[A-Za-z0-9_-]{22}$/;
+const hy = (path, cred, init = {}, e = env) =>
+  worker.fetch(
+    new Request(W + path, {
+      ...init,
+      headers: { Origin: LOCAL, "Content-Type": "application/json", ...(cred ? { Authorization: "Bearer " + cred } : {}), ...(init.headers || {}) },
+    }),
+    e,
+  );
+const newInvite = (name, cred = token, e = env) => hy("/hanyu/invites", cred, { method: "POST", body: JSON.stringify({ name }) }, e);
+const dropInvite = (id, cred = token, e = env) => hy("/hanyu/invites/" + id, cred, { method: "DELETE" }, e);
+// Computed independently of the Worker: proves the documented code format.
+const signInvite = (id) => id + "." + createHmac("sha256", env.SESSION_SECRET).update("hanyu-invite:v1:" + id).digest().subarray(0, 16).toString("base64url");
+const HANYU_SAMPLE = {
+  scenarios: [{ id: "begruessung", title: "Begrüßen & Kennenlernen", phrases: [{ id: "begruessung-01", zh: "你好！", py: "Nǐ hǎo!", de: "Hallo! / Guten Tag!" }] }],
+  patterns: [{ id: "moechte", zh: "我想要{x}。", fillers: [] }],
+  pronunciation: { tones: ["ā", "á", "ǎ", "à"] },
+};
+const CONTENT_SHA = "c0".repeat(20);
+const setContent = (obj, sha = CONTENT_SHA) => gh.files.set(".hanyu/content.json", { content: utf8ToB64(JSON.stringify(obj)), sha });
+const assertHanyuHeaders = (res, cors = true) => {
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
+  assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  assert.equal(res.headers.get("Access-Control-Allow-Origin"), cors ? LOCAL : null);
+};
+
+let guest; // { id, code } of an active invite
+
+test("hanyu: invite name cleaning", () => {
+  assert.equal(cleanInviteName("  Anna\u0007 B\n "), "Anna B");
+  assert.equal(cleanInviteName("汉".repeat(60)), "汉".repeat(60));
+  for (const bad of ["", "   ", "\u0001\u0002", "a".repeat(61), "汉".repeat(61), 42, null, undefined]) {
+    assert.throws(() => cleanInviteName(bad), `${JSON.stringify(bad)} should be rejected`);
+  }
+});
+
+test("hanyu: only the owner can create invites; the code unlocks the content", async () => {
+  setContent(HANYU_SAMPLE);
+  let res = await newInvite("Testgast", null);
+  assert.equal(res.status, 401);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { error: "unauthorized" });
+  assert.ok(!gh.files.has(".hanyu/invites.json"));
+
+  res = await newInvite("  Testgast \u0000");
+  assert.equal(res.status, 201);
+  assertHanyuHeaders(res);
+  const { invite } = await res.json();
+  assert.match(invite.id, /^[A-Za-z0-9_-]{11}$/);
+  assert.match(invite.code, CODE_RE);
+  assert.equal(invite.code, signInvite(invite.id));
+  assert.equal(invite.name, "Testgast");
+  assert.equal(invite.revoked, null);
+  assert.ok(!Number.isNaN(Date.parse(invite.created)));
+  const stored = JSON.parse(b64ToUtf8(gh.files.get(".hanyu/invites.json").content));
+  assert.deepEqual(stored, { version: 1, invites: { [invite.id]: { name: "Testgast", created: invite.created } } });
+  assert.ok(!JSON.stringify(stored).includes(invite.code.split(".")[1]), "the code itself is not stored");
+  guest = invite;
+
+  res = await hy("/hanyu/content", guest.code);
+  assert.equal(res.status, 200);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { viewer: { role: "guest", name: "Testgast" }, version: CONTENT_SHA, content: HANYU_SAMPLE });
+
+  // A guest code is no owner credential.
+  assert.equal((await newInvite("Freund", guest.code)).status, 401);
+  assert.equal((await hy("/hanyu/invites", guest.code)).status, 401);
+  assert.equal((await dropInvite(guest.id, guest.code)).status, 401);
+  assert.equal((await hy("/hanyu/invites", null)).status, 401);
+  assert.equal((await dropInvite(guest.id, null)).status, 401);
+});
+
+test("hanyu: owner session reads the content; ?have= short-circuits", async () => {
+  let res = await hy("/hanyu/content", token);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { viewer: { role: "owner", name: "TWWinde" }, version: CONTENT_SHA, content: HANYU_SAMPLE });
+
+  res = await hy("/hanyu/content?have=" + CONTENT_SHA, guest.code);
+  assert.equal(res.status, 200);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { viewer: { role: "guest", name: "Testgast" }, version: CONTENT_SHA, unchanged: true });
+
+  res = await hy("/hanyu/content?have=" + "0".repeat(40), guest.code);
+  assert.deepEqual((await res.json()).content, HANYU_SAMPLE, "an old version gets the new content");
+
+  // Content with Chinese text larger than one base64 line survives GitHub's line wrapping.
+  const big = { ...HANYU_SAMPLE, patterns: Array.from({ length: 50 }, (_, i) => ({ id: "p" + i, zh: "我想要一杯咖啡。" })) };
+  setContent(big, "c1".repeat(20));
+  res = await hy("/hanyu/content", guest.code);
+  assert.deepEqual(await res.json(), { viewer: { role: "guest", name: "Testgast" }, version: "c1".repeat(20), content: big });
+  setContent(HANYU_SAMPLE);
+});
+
+test("hanyu: bad credentials are 401 and never reach GitHub", async () => {
+  const [id, sig] = guest.code.split(".");
+  const flip = (s, i) => s.slice(0, i) + (s[i] === "A" ? "B" : "A") + s.slice(i + 1);
+  const before = gh.calls.length;
+  for (const cred of [
+    id + "." + flip(sig, 0), // tampered signature
+    id + "." + flip(sig, 21), // tampered last character
+    flip(id, 3) + "." + sig, // other id, same signature
+    guest.code + "A", // malformed
+    id, // id only
+    "abc.def",
+    token.slice(0, -2) + "AA", // tampered session
+  ]) {
+    const res = await hy("/hanyu/content", cred);
+    assert.equal(res.status, 401, cred);
+    assertHanyuHeaders(res);
+    assert.deepEqual(await res.json(), { error: "unauthorized" });
+  }
+  assert.equal((await hy("/hanyu/content", null)).status, 401, "no Authorization");
+  assert.equal((await hy("/hanyu/content", null, { headers: { Authorization: "Basic " + guest.code } })).status, 401);
+  assert.equal(gh.calls.length, before, "signature is checked before the registry is read");
+
+  const start = await call("/auth/login");
+  const state = new URL(start.headers.get("Location")).searchParams.get("state");
+  assert.equal((await hy("/hanyu/content", state)).status, 401, "a login state token is not a session");
+  assert.equal((await hy("/hanyu/content", token, {}, { ...env, SESSION_VERSION: "2" })).status, 401, "old session");
+});
+
+test("hanyu: a disallowed origin is refused, with the hanyu headers", async () => {
+  const res = await hy("/hanyu/content", token, { headers: { Origin: "https://evil.example" } });
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), { error: "origin not allowed" });
+  assertHanyuHeaders(res, false);
+  const pre = await hy("/hanyu/content", null, { method: "OPTIONS", headers: { Origin: "https://evil.example" } });
+  assert.equal(pre.status, 403);
+});
+
+test("hanyu: CORS preflight", async () => {
+  const res = await hy("/hanyu/invites/" + guest.id, null, {
+    method: "OPTIONS",
+    headers: { "Access-Control-Request-Method": "DELETE", "Access-Control-Request-Headers": "authorization" },
+  });
+  assert.equal(res.status, 204);
+  assertHanyuHeaders(res);
+  assert.match(res.headers.get("Access-Control-Allow-Methods"), /DELETE/);
+  assert.match(res.headers.get("Access-Control-Allow-Headers"), /Authorization/);
+});
+
+test("hanyu: revoke, then delete; both lock the code out", async () => {
+  const { invite } = await (await newInvite("Zweiter Gast")).json();
+  assert.equal((await hy("/hanyu/content", invite.code)).status, 200);
+
+  let res = await dropInvite(invite.id);
+  assert.equal(res.status, 200);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { ok: true, state: "revoked" });
+  res = await hy("/hanyu/content", invite.code);
+  assert.equal(res.status, 403);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { error: "revoked" });
+
+  const listed = (await (await hy("/hanyu/invites", token)).json()).invites.find((i) => i.id === invite.id);
+  assert.equal(listed.code, null);
+  assert.ok(!Number.isNaN(Date.parse(listed.revoked)));
+  assert.equal(listed.name, "Zweiter Gast");
+
+  res = await dropInvite(invite.id);
+  assert.deepEqual(await res.json(), { ok: true, state: "deleted" });
+  assert.ok(!(invite.id in JSON.parse(b64ToUtf8(gh.files.get(".hanyu/invites.json").content)).invites));
+  assert.deepEqual(await (await hy("/hanyu/content", invite.code)).json(), { error: "revoked" });
+  assert.equal((await hy("/hanyu/content", invite.code)).status, 403);
+
+  res = await dropInvite(invite.id);
+  assert.equal(res.status, 404);
+  assertHanyuHeaders(res);
+  assert.equal((await dropInvite("abc")).status, 404, "malformed id");
+  assert.equal((await dropInvite("A".repeat(11))).status, 404, "unknown id");
+  // A correctly signed code for an id that was never issued.
+  assert.deepEqual(await (await hy("/hanyu/content", signInvite("B".repeat(11)))).json(), { error: "revoked" });
+  assert.equal((await hy("/hanyu/content", guest.code)).status, 200, "other invites are untouched");
+});
+
+test("hanyu: invite names are validated", async () => {
+  for (const name of ["", "   ", "\u0001\u0007", "x".repeat(61)]) {
+    const res = await newInvite(name);
+    assert.equal(res.status, 400, JSON.stringify(name));
+    assertHanyuHeaders(res);
+  }
+  assert.equal((await hy("/hanyu/invites", token, { method: "POST", body: JSON.stringify({}) })).status, 400);
+  assert.equal((await hy("/hanyu/invites", token, { method: "POST", body: "{ nope" })).status, 400);
+  const res = await newInvite("Li\tMing\u200b");
+  assert.equal(res.status, 201);
+  const { invite } = await res.json();
+  assert.equal(invite.name, "LiMing\u200b", "control characters (Cc) are removed; other characters are kept");
+  await dropInvite(invite.id);
+  await dropInvite(invite.id);
+});
+
+test("hanyu: list is newest first, codes only for active invites; at most 200", async () => {
+  const saved = gh.files.get(".hanyu/invites.json");
+  const ids = { a: "aaaaaaaaaaa", b: "bbbbbbbbbbb", c: "ccccccccccc" };
+  const registry = {
+    version: 1,
+    invites: {
+      [ids.a]: { name: "Alt", created: "2026-01-01T00:00:00.000Z" },
+      [ids.c]: { name: "Neu", created: "2026-03-01T00:00:00.000Z" },
+      [ids.b]: { name: "Mitte", created: "2026-02-01T00:00:00.000Z", revoked: "2026-02-02T00:00:00.000Z" },
+      "bad id": { name: "ignored", created: "2026-04-01T00:00:00.000Z" },
+    },
+  };
+  gh.files.set(".hanyu/invites.json", { content: utf8ToB64(JSON.stringify(registry)), sha: "d0".repeat(20) });
+  const res = await hy("/hanyu/invites", token);
+  assert.equal(res.status, 200);
+  assertHanyuHeaders(res);
+  assert.deepEqual((await res.json()).invites, [
+    { id: ids.c, name: "Neu", created: "2026-03-01T00:00:00.000Z", revoked: null, code: signInvite(ids.c) },
+    { id: ids.b, name: "Mitte", created: "2026-02-01T00:00:00.000Z", revoked: "2026-02-02T00:00:00.000Z", code: null },
+    { id: ids.a, name: "Alt", created: "2026-01-01T00:00:00.000Z", revoked: null, code: signInvite(ids.a) },
+  ]);
+
+  const full = { version: 1, invites: {} };
+  for (let i = 0; i < 200; i++) full.invites[String(i).padStart(11, "x")] = { name: "g" + i, created: "2026-01-01T00:00:00.000Z" };
+  gh.files.set(".hanyu/invites.json", { content: utf8ToB64(JSON.stringify(full)), sha: "d1".repeat(20) });
+  const r = await newInvite("einer zu viel");
+  assert.equal(r.status, 409);
+  assert.equal(gh.files.get(".hanyu/invites.json").sha, "d1".repeat(20));
+  gh.files.set(".hanyu/invites.json", saved);
+});
+
+test("hanyu: missing content is 503, broken content 500", async () => {
+  gh.files.delete(".hanyu/content.json");
+  let res = await hy("/hanyu/content", guest.code);
+  assert.equal(res.status, 503);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { error: "content unavailable" });
+
+  gh.files.set(".hanyu/content.json", { content: utf8ToB64("{ not json"), sha: "e0".repeat(20) });
+  res = await hy("/hanyu/content", token);
+  assert.equal(res.status, 500);
+  assertHanyuHeaders(res);
+  setContent(HANYU_SAMPLE);
+});
+
+test("hanyu: wrong methods and unknown routes", async () => {
+  for (const [path, method, status] of [
+    ["/hanyu/content", "POST", 405],
+    ["/hanyu/content", "DELETE", 405],
+    ["/hanyu/invites", "PUT", 405],
+    ["/hanyu/invites/" + guest.id, "GET", 405],
+    ["/hanyu/other", "GET", 404],
+    ["/hanyu", "GET", 404],
+  ]) {
+    const res = await hy(path, token, { method });
+    assert.equal(res.status, status, `${method} ${path}`);
+    assertHanyuHeaders(res);
+  }
+});
+
+test("hanyu: an unreadable invite list is a 500 and is never overwritten", async () => {
+  const saved = gh.files.get(".hanyu/invites.json");
+  gh.files.set(".hanyu/invites.json", { content: utf8ToB64("{ not json"), sha: "f0".repeat(20) });
+  const writes = () => gh.calls.filter((c) => c.startsWith("PUT ") && c.includes(".hanyu")).length;
+  const before = writes();
+  for (const res of [await newInvite("Neu"), await dropInvite(guest.id), await hy("/hanyu/invites", token), await hy("/hanyu/content", guest.code)]) {
+    assert.equal(res.status, 500);
+    assertHanyuHeaders(res);
+  }
+  assert.equal(writes(), before);
+  assert.equal(b64ToUtf8(gh.files.get(".hanyu/invites.json").content), "{ not json");
+  gh.files.set(".hanyu/invites.json", saved);
+  assert.equal((await hy("/hanyu/content", guest.code)).status, 200);
+});
+
+test("hanyu files cannot be reached through /api or /public", async () => {
+  gh.files.set(".hanyu/secret.md", { content: utf8ToB64("# hidden\n"), sha: "ab".repeat(20) });
+  gh.files.set(".hanyu/pic.png", { content: Buffer.from(PNG).toString("base64"), sha: "ac".repeat(20) });
+  for (const p of [".hanyu/content.json", ".hanyu/invites.json", ".hanyu/secret.md", "/.hanyu/secret.md", "x/../.hanyu/secret.md"]) {
+    assert.equal((await authed("/api/file?path=" + encodeURIComponent(p))).status, 400, `GET /api/file ${p}`);
+    assert.equal((await authed(imageUrl(p))).status, 400, `GET /api/image ${p}`);
+  }
+  assert.equal((await authed(imageUrl(".hanyu/pic.png"))).status, 400);
+  assert.equal((await authed("/api/file", { method: "PUT", body: JSON.stringify({ path: ".hanyu/content.json", content: "x" }) })).status, 400);
+  assert.equal((await authed("/api/file", { method: "DELETE", body: JSON.stringify({ path: ".hanyu/secret.md", sha: "ab".repeat(20) }) })).status, 400);
+  assert.equal((await share(".hanyu/secret.md")).status, 400);
+  assert.equal((await authed("/api/folder", { method: "POST", body: JSON.stringify({ path: ".hanyu" }) })).status, 400);
+
+  const tree = await (await authed("/api/tree")).json();
+  assert.ok(![...tree.files, ...tree.folders].some((f) => f.path.includes(".hanyu")), "not listed");
+
+  await put("hanyu-test/link.md", "![x](../.hanyu/pic.png) ![y](/.hanyu/pic.png)\n");
+  const id = (await (await share("hanyu-test/link.md")).json()).id;
+  for (const src of ["../.hanyu/pic.png", "/.hanyu/pic.png", "../.hanyu/content.json"]) {
+    assert.equal((await pub(`/public/image?s=${id}&src=${encodeURIComponent(src)}`)).status, 404, src);
+  }
+  for (const s of [".hanyu/content.json", "../.hanyu/invites.json", guest.code, guest.id]) {
+    assert.equal((await pub("/public/note?s=" + encodeURIComponent(s))).status, 404, s);
+  }
+  assert.equal((await pub("/api/file?path=" + encodeURIComponent(".hanyu/content.json"))).status, 401);
+  assert.equal((await hy("/api/me", guest.code)).status, 401, "an invite code is no notebook session");
+  gh.files.delete(".hanyu/secret.md");
+  gh.files.delete(".hanyu/pic.png");
+});
+
+test("hanyu: registry and content are cached; revoking clears the registry cache", async () => {
+  const cached = { ...env, HANYU_CACHE_SECONDS: "20", HANYU_CONTENT_CACHE_SECONDS: "120" };
+  const { invite } = await (await newInvite("Cache-Gast", token, cached)).json();
+  assert.equal((await hy("/hanyu/content", invite.code, {}, cached)).status, 200);
+
+  const before = gh.calls.length;
+  for (let i = 0; i < 5; i++) assert.equal((await hy("/hanyu/content", invite.code, {}, cached)).status, 200);
+  assert.equal((await hy("/hanyu/content?have=" + CONTENT_SHA, guest.code, {}, cached)).status, 200);
+  assert.equal(gh.calls.length, before, "no GitHub requests for repeat views");
+
+  setContent({ ...HANYU_SAMPLE, patterns: [] }, "c2".repeat(20));
+  assert.equal((await (await hy("/hanyu/content", invite.code, {}, cached)).json()).version, CONTENT_SHA, "content is cached");
+  assert.equal((await (await hy("/hanyu/content", invite.code)).json()).version, "c2".repeat(20), "TTL 0 bypasses the cache");
+
+  assert.deepEqual(await (await dropInvite(invite.id, token, cached)).json(), { ok: true, state: "revoked" });
+  assert.equal((await hy("/hanyu/content", invite.code, {}, cached)).status, 403, "revocation is immediate in this isolate");
+  await dropInvite(invite.id);
+  setContent(HANYU_SAMPLE);
 });

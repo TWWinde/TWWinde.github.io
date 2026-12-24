@@ -15,12 +15,16 @@
  *   lives in the notes repo itself (SHARES_FILE, hidden from the note list). Anyone
  *   holding the id can read that one note through GET /public/note and the images
  *   the note references through GET /public/image — nothing else, and no login.
+ * - Chinese-learning page (/hanyu/*): its content (.hanyu/content.json in the notes repo)
+ *   is served to the owner or to guests with a personal invite code (HMAC-signed with
+ *   SESSION_SECRET, revocable through .hanyu/invites.json). See the hanyu section below.
  *
  * Secrets (wrangler secret put ...):
  *   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_TOKEN, SESSION_SECRET
  * Vars (wrangler.toml [vars]):
  *   ALLOWED_LOGIN, NOTES_REPO, NOTES_BRANCH, FRONTEND_URL, ALLOWED_ORIGINS,
  *   SESSION_DAYS, SESSION_VERSION
+ *   optional: SHARE_CACHE_SECONDS, HANYU_CACHE_SECONDS, HANYU_CONTENT_CACHE_SECONDS
  */
 
 const GH_API = "https://api.github.com";
@@ -39,15 +43,39 @@ const KEEP_FILE = ".keep";
 const SHARES_FILE = ".shares.json";
 const SHARE_ID_RE = /^[A-Za-z0-9_-]{22}$/; // 16 random bytes, base64url
 const SHARE_CACHE_SECONDS = 20;
+const HANYU_INVITES_FILE = ".hanyu/invites.json";
+const HANYU_CONTENT_FILE = ".hanyu/content.json";
+const INVITE_ID_RE = /^[A-Za-z0-9_-]{11}$/; // 8 random bytes, base64url
+const INVITE_CODE_RE = /^([A-Za-z0-9_-]{11})\.([A-Za-z0-9_-]{22})$/; // id . first 16 bytes of the HMAC
+const MAX_INVITES = 200;
+const HANYU_CACHE_SECONDS = 20;
+const HANYU_CONTENT_CACHE_SECONDS = 120;
+const HANYU_HEADERS = { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" };
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const origin = request.headers.get("Origin");
     const cors = corsHeaders(origin, env);
+    const isHanyu = url.pathname === "/hanyu" || url.pathname.startsWith("/hanyu/");
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: cors ? 204 : 403, headers: cors || {} });
+      return new Response(null, { status: cors ? 204 : 403, headers: { ...(cors || {}), ...(isHanyu ? HANYU_HEADERS : {}) } });
+    }
+
+    if (isHanyu) {
+      // Own catch so that errors, too, carry the CORS and no-store / noindex headers.
+      let res;
+      if (!cors && origin) {
+        res = json({ error: "origin not allowed" }, 403);
+      } else {
+        try {
+          res = await hanyuApi(request, url, env);
+        } catch (err) {
+          res = errorResponse(err);
+        }
+      }
+      return withHeaders(res, { ...(cors || {}), ...HANYU_HEADERS });
     }
 
     try {
@@ -71,13 +99,17 @@ export default {
       if (url.pathname === "/") return json({ ok: true, service: "notebook" });
       return json({ error: "not found" }, 404, cors);
     } catch (err) {
-      const status = err instanceof HttpError ? err.status : 500;
-      const message = err instanceof HttpError ? err.message : "internal error";
-      if (status === 500) console.error(err);
-      return json({ error: message }, status, cors);
+      return errorResponse(err, cors);
     }
   },
 };
+
+function errorResponse(err, extra) {
+  const status = err instanceof HttpError ? err.status : 500;
+  const message = err instanceof HttpError ? err.message : "internal error";
+  if (status === 500) console.error(err);
+  return json({ error: message }, status, extra);
+}
 
 /* ------------------------------------------------------------------ auth */
 
@@ -508,6 +540,227 @@ async function publicApi(url, env) {
     default:
       throw new HttpError(404, "not found");
   }
+}
+
+/* ----------------------------------------------------------------- hanyu */
+
+// Chinese-learning page. Its content lives in the private notes repo (HANYU_CONTENT_FILE) and is
+// served only to the owner (notebook session) or to a guest holding an invite code. The code is
+// id + "." + HMAC(SESSION_SECRET, "hanyu-invite:v1:" + id), so it is never stored: the registry
+// (HANYU_INVITES_FILE) only says which ids exist and which are revoked.
+// Per-isolate cache, like shareCache: a revoked invite keeps working for up to HANYU_CACHE_SECONDS.
+const hanyuCache = { registry: null, content: null };
+
+function hanyuTtlMs(value, fallback) {
+  const n = Number(value ?? fallback);
+  return Number.isFinite(n) && n > 0 ? n * 1000 : 0;
+}
+
+async function hanyuApi(request, url, env) {
+  const method = request.method;
+  if (url.pathname === "/hanyu/content") {
+    if (method !== "GET") throw new HttpError(405, "method not allowed");
+    const viewer = await hanyuViewer(request, env);
+    const { version, content } = await hanyuContent(env);
+    if (url.searchParams.get("have") === version) return json({ viewer, version, unchanged: true });
+    return json({ viewer, version, content });
+  }
+  if (url.pathname === "/hanyu/invites") {
+    if (method !== "GET" && method !== "POST") throw new HttpError(405, "method not allowed");
+    await hanyuOwner(request, env);
+    if (method === "GET") return json({ invites: await listInvites(env) });
+    const body = await readJson(request);
+    const name = cleanInviteName(body && body.name);
+    const invite = await updateInvites(
+      env,
+      (invites) => {
+        if (Object.keys(invites).length >= MAX_INVITES) throw new HttpError(409, "too many invites");
+        let id;
+        do id = b64urlEncodeBytes(crypto.getRandomValues(new Uint8Array(8)));
+        while (Object.hasOwn(invites, id));
+        invites[id] = { name, created: new Date().toISOString() };
+        return { changed: true, value: { id, ...invites[id] } };
+      },
+      "Add hanyu invite",
+    );
+    return json({ invite: { ...invite, revoked: null, code: await inviteCode(env, invite.id) } }, 201);
+  }
+  if (url.pathname.startsWith("/hanyu/invites/")) {
+    if (method !== "DELETE") throw new HttpError(405, "method not allowed");
+    await hanyuOwner(request, env);
+    const id = url.pathname.slice("/hanyu/invites/".length);
+    const gone = () => new HttpError(404, "invite not found");
+    if (!INVITE_ID_RE.test(id)) throw gone();
+    const state = await updateInvites(
+      env,
+      (invites) => {
+        const inv = Object.hasOwn(invites, id) ? invites[id] : null;
+        if (!inv) throw gone();
+        if (inv.revoked) {
+          delete invites[id];
+          return { changed: true, value: "deleted" };
+        }
+        inv.revoked = new Date().toISOString();
+        return { changed: true, value: "revoked" };
+      },
+      `Revoke/delete hanyu invite ${id}`,
+    );
+    return json({ ok: true, state });
+  }
+  throw new HttpError(404, "not found");
+}
+
+function bearer(request) {
+  const m = (request.headers.get("Authorization") || "").match(/^Bearer\s+(\S+)$/);
+  return m ? m[1] : null;
+}
+
+/* Owner-only routes: a notebook session. An invite code is never enough. */
+async function hanyuOwner(request, env) {
+  const cred = bearer(request);
+  const session = cred && !INVITE_CODE_RE.test(cred) ? await readSession(request, env) : null;
+  if (!session) throw new HttpError(401, "unauthorized");
+  return session;
+}
+
+/* { role, name } of whoever may read the content; 401 for no or bad credentials, 403 for a
+   correctly signed code whose invite was revoked (or deleted). */
+async function hanyuViewer(request, env) {
+  const cred = bearer(request);
+  if (!cred) throw new HttpError(401, "unauthorized");
+  const m = cred.match(INVITE_CODE_RE);
+  if (!m) {
+    const session = await readSession(request, env);
+    if (!session) throw new HttpError(401, "unauthorized");
+    return { role: "owner", name: session.sub };
+  }
+  if (!constantTimeEqual(m[2], await inviteSig(env, m[1]))) throw new HttpError(401, "unauthorized");
+  const invites = await cachedInvites(env);
+  const inv = Object.hasOwn(invites, m[1]) ? invites[m[1]] : null;
+  if (!inv || inv.revoked) throw new HttpError(403, "revoked");
+  return { role: "guest", name: inv.name };
+}
+
+async function inviteSig(env, id) {
+  const key = await hmacKey(env.SESSION_SECRET);
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`hanyu-invite:v1:${id}`));
+  return b64urlEncodeBytes(new Uint8Array(mac).subarray(0, 16));
+}
+
+async function inviteCode(env, id) {
+  return `${id}.${await inviteSig(env, id)}`;
+}
+
+function constantTimeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+export function cleanInviteName(name) {
+  // eslint-disable-next-line no-control-regex
+  const s = typeof name === "string" ? name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "").trim() : "";
+  const len = [...s].length;
+  if (len < 1 || len > 60) throw new HttpError(400, "name must be 1-60 characters");
+  return s;
+}
+
+/* Returns { sha, invites: { id: { name, created, revoked? } } }. A missing file is an empty list;
+   an unreadable one is a 500, never "empty" (the next write would wipe every invite). */
+async function readInvites(env) {
+  let file;
+  try {
+    file = await readNote(env, HANYU_INVITES_FILE);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) return { sha: null, invites: {} };
+    throw err;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(file.content || "{}");
+  } catch {
+    throw new HttpError(500, "invite list is unreadable");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new HttpError(500, "invite list is unreadable");
+  const invites = {};
+  for (const [id, inv] of Object.entries(parsed.invites || {})) {
+    if (INVITE_ID_RE.test(id) && inv && typeof inv.name === "string") {
+      invites[id] = { name: inv.name, created: typeof inv.created === "string" ? inv.created : "" };
+      if (typeof inv.revoked === "string" && inv.revoked) invites[id].revoked = inv.revoked;
+    }
+  }
+  return { sha: file.sha, invites };
+}
+
+async function cachedInvites(env) {
+  const now = Date.now();
+  const ttl = hanyuTtlMs(env.HANYU_CACHE_SECONDS, HANYU_CACHE_SECONDS);
+  const hit = hanyuCache.registry;
+  if (ttl && hit && hit.until > now) return hit.invites;
+  const { invites } = await readInvites(env);
+  hanyuCache.registry = ttl ? { until: now + ttl, invites } : null;
+  return invites;
+}
+
+async function listInvites(env) {
+  const { invites } = await readInvites(env);
+  const list = await Promise.all(
+    Object.entries(invites).map(async ([id, inv]) => ({
+      id,
+      name: inv.name,
+      created: inv.created,
+      revoked: inv.revoked || null,
+      code: inv.revoked ? null : await inviteCode(env, id),
+    })),
+  );
+  return list.sort((a, b) => (a.created < b.created ? 1 : a.created > b.created ? -1 : a.id < b.id ? -1 : 1));
+}
+
+/* Read-modify-write of the invite registry; retried when someone else wrote in between. */
+async function updateInvites(env, mutate, message) {
+  for (let attempt = 0; ; attempt++) {
+    const reg = await readInvites(env);
+    const result = mutate(reg.invites);
+    if (!result.changed) return result.value;
+    const body = JSON.stringify({ version: 1, invites: reg.invites }, null, 2) + "\n";
+    try {
+      await writeNote(env, HANYU_INVITES_FILE, body, reg.sha, message);
+      hanyuCache.registry = null;
+      return result.value;
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 409) || attempt >= 2) throw err;
+    }
+  }
+}
+
+/* { version, content }: version is the git blob sha of the content file. */
+async function hanyuContent(env) {
+  const now = Date.now();
+  const ttl = hanyuTtlMs(env.HANYU_CONTENT_CACHE_SECONDS, HANYU_CONTENT_CACHE_SECONDS);
+  const hit = hanyuCache.content;
+  if (ttl && hit && hit.until > now) return hit.value;
+  let file;
+  try {
+    file = await readNote(env, HANYU_CONTENT_FILE);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) throw new HttpError(503, "content unavailable");
+    throw err;
+  }
+  let content;
+  try {
+    content = JSON.parse(file.content);
+  } catch (err) {
+    console.error("hanyu content is not valid JSON", err && err.message);
+    throw new HttpError(500, "content unreadable");
+  }
+  if (!content || typeof content !== "object" || Array.isArray(content)) {
+    console.error("hanyu content is not a JSON object");
+    throw new HttpError(500, "content unreadable");
+  }
+  const value = { version: file.sha, content };
+  hanyuCache.content = ttl ? { until: now + ttl, value } : null;
+  return value;
 }
 
 /* Relative image reference -> repo path. null = not a repo image (external, data:, …); "" = refused.

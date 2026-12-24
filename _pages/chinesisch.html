@@ -1,0 +1,19 @@
+---
+permalink: /chinesisch/
+title: "Chinesisch lernen"
+layout: default
+sitemap: false
+description: "Praktisches Chinesisch für Deutschsprachige: Sätze für den Alltag in China mit Pinyin, Audio, Satzbaukasten, Aussprachetraining und Karteikarten."
+excerpt: "Praktisches Chinesisch für Deutschsprachige: Sätze für den Alltag in China mit Pinyin, Audio, Satzbaukasten, Aussprachetraining und Karteikarten."
+---
+{% include base_path %}
+<link rel="stylesheet" href="{{ base_path }}/assets/css/hanyu.css?v={{ site.time | date: '%s' }}">
+
+<div id="hanyu" class="hy" lang="de" data-api="{{ site.notes_api }}" data-app="{{ base_path }}/assets/js/hanyu/app.js?v={{ site.time | date: '%s' }}">
+  <noscript>
+    <p class="hy-msg">Diese Lernseite braucht JavaScript. Bitte aktivieren Sie JavaScript in Ihrem Browser, um Chinesisch für den Alltag zu nutzen.</p>
+  </noscript>
+</div>
+<div id="hanyu-account" class="hy hy-account" lang="de"></div>
+
+<script src="{{ base_path }}/assets/js/hanyu/gate.js?v={{ site.time | date: '%s' }}"></script>
