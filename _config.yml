@@ -192,6 +192,7 @@ exclude:
   - log
   - node_modules
   - notes-service
+  - paper-clipper
   - package.json*
   - Rakefile
   - README

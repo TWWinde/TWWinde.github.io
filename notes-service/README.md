@@ -84,6 +84,39 @@ Cloudflare Worker (本目录 worker.js)
 - 换 `SESSION_SECRET` 会让**所有邀请链接**同时失效(笔记本会话也一样);只想全部下线笔记本会话时改 `SESSION_VERSION` 即可,邀请链接不受影响。
 - 上线(不含 KI-Hilfe)不需要新密钥:页面和笔记本在同一个来源(`twwinde.github.io`),已经在允许列表里;部署新版 Worker 即可。
 
+## 文献库 / Literature library (`/papers/*`, papers.js)
+
+- 页面 `https://twwinde.github.io/papers/` 和浏览器插件 `paper-clipper/` 共用这组接口。认证:`Authorization: Bearer <token>`,可以是笔记本的会话令牌(`nb_token`),也可以是 `POST /papers/token` 发的文献库专用令牌(180 天,载荷带 `t: "papers"`,笔记本的 `/api/*` 不认它)。来源规则:没有 `Origin`、在 CORS 允许列表里、或 `chrome-extension://` 才放行,其他来源 403。响应都带 `Cache-Control: no-store` 和 `X-Robots-Tag: noindex, nofollow`。
+- 接口:
+
+  | 路由 | 作用 |
+  |---|---|
+  | `GET /papers/library` | `{ categories, papers, ai, login }`,`ai` 表示是否配置了 LLM |
+  | `GET /papers/lookup?url=` | 这个链接是否已收藏(按规范化后的 key 比对) |
+  | `POST /papers/items` | 收藏;arXiv 链接自动从 arXiv API 补全元数据,其他网页读 `citation_*` / Open Graph;`summarize: true` 时在后台生成总结 |
+  | `GET` / `PUT` / `DELETE /papers/items/<id>` | 读 / 改(标题、作者、分类、状态、星标、私人笔记等)/ 删 |
+  | `POST /papers/items/<id>/summary` | 同步生成中文总结,`mode`: `auto`(默认,有 arXiv HTML 全文就用全文,否则用摘要)/ `abstract` / `full` |
+  | `POST` / `PUT /papers/categories` | 新建分类 / 整体替换分类列表(改名、排序、删除;删除的分类从所有论文里去掉) |
+  | `POST /papers/token` | 用会话令牌换文献库专用令牌(给插件用) |
+
+- 存储(私有笔记仓库,点开头的目录,笔记接口读不到):`.papers/index.json` 是列表(分类、每篇的状态/星标/分类和显示用的标题作者等,一行一篇),`.papers/items/<id>.json` 是每篇的内容(摘要、私人笔记、总结)。`<id>` 是 key 的 SHA-256 前 12 位,key 例如 `arxiv:2311.18828`、`doi:10.…`、`openreview:<id>`、`url:<规范化链接>`。列表每次写入都带 sha,冲突时重读重做最多 4 次。私人笔记不会发给 LLM。
+- 总结:任何 OpenAI 兼容的 chat-completions 接口,默认 DeepSeek(`deepseek-flash`,JSON 输出模式,关闭思考模式)。后台生成受 Cloudflare 限制(响应后最多再跑 30 秒),所以页面看到 `pending` 超过 90 秒会显示手动按钮。
+- 可选配置(都不设就没有总结功能,其余照常可用):
+
+  | 名称 | 位置 | 说明 |
+  |---|---|---|
+  | `PAPERS_LLM_API_KEY` 或 `DEEPSEEK_API_KEY` | secret | LLM 密钥。**已经设置了 `DEEPSEEK_API_KEY` 就不需要新密钥** |
+  | `PAPERS_LLM_BASE_URL` 或 `DEEPSEEK_BASE_URL` | wrangler.toml(可选) | 默认 `https://api.deepseek.com`(请求发到 `<base>/chat/completions`) |
+  | `PAPERS_LLM_MODEL` 或 `DEEPSEEK_MODEL` | wrangler.toml(可选) | 默认 `deepseek-flash` |
+
+- 本地预览(假 GitHub + 9 篇示例论文 + 假 LLM,arXiv 走真实网络;Worker 在 8788,页面在 4001,不影响 `npm run dev`):
+
+  ```bash
+  cd notes-service && npm run dev-papers
+  ```
+
+  启动后打印带令牌的页面地址和一条可直接粘贴的 `curl`。`PAPERS_DEV_LLM=fail` 让每次总结失败,`PAPERS_DEV_LLM=off` 模拟没有配置 LLM。
+
 ## 一次性部署(约 15 分钟)
 
 ### 1. 建私有笔记仓库

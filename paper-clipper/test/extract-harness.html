@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<!-- Runs the real extract.js against saved fixtures (parsed with DOMParser, so their scripts never run)
+     and prints the results as JSON into #out. Driven by extract.chrome.test.mjs via headless Chrome. -->
+<html><head><meta charset="utf-8"><title>extract harness</title></head>
+<body><pre id="out">running</pre>
+<script src="../extract.js"></script>
+<script>
+(async () => {
+  const cases = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+  const results = {};
+  for (const [file, href] of cases) {
+    try {
+      const html = await (await fetch("fixtures/" + file)).text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      results[file] = globalThis.twwPapersExtract(doc, href);
+    } catch (e) {
+      results[file] = { error: String(e && e.stack || e) };
+    }
+  }
+  document.getElementById("out").textContent = JSON.stringify(results);
+})();
+</script>
+</body></html>

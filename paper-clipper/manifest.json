@@ -1,0 +1,84 @@
+{
+  "manifest_version": 3,
+  "name": "文献库助手",
+  "version": "0.1.0",
+  "description": "在论文页面一键保存到个人文献库,可选分类,并可自动生成中文总结。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "保存到文献库",
+    "default_popup": "panel.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": ["storage", "activeTab", "scripting"],
+  "host_permissions": [
+    "https://twwinde-notebook.twwinde-notebook.workers.dev/*",
+    "http://localhost:8788/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://twwinde.github.io/papers/*", "http://localhost:4001/papers/*"],
+      "js": ["lib.js", "connect.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://arxiv.org/*",
+        "https://www.alphaxiv.org/*",
+        "https://alphaxiv.org/*",
+        "https://openreview.net/*",
+        "https://aclanthology.org/*",
+        "https://proceedings.mlr.press/*",
+        "https://openaccess.thecvf.com/*",
+        "https://proceedings.neurips.cc/*",
+        "https://papers.nips.cc/*",
+        "https://huggingface.co/papers/*",
+        "https://www.semanticscholar.org/*",
+        "https://dl.acm.org/*",
+        "https://ieeexplore.ieee.org/*",
+        "https://link.springer.com/*",
+        "https://www.nature.com/*",
+        "https://www.sciencedirect.com/*",
+        "https://www.biorxiv.org/*"
+      ],
+      "js": ["lib.js", "extract.js", "fab.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["panel.html"],
+      "matches": [
+        "https://arxiv.org/*",
+        "https://www.alphaxiv.org/*",
+        "https://alphaxiv.org/*",
+        "https://openreview.net/*",
+        "https://aclanthology.org/*",
+        "https://proceedings.mlr.press/*",
+        "https://openaccess.thecvf.com/*",
+        "https://proceedings.neurips.cc/*",
+        "https://papers.nips.cc/*",
+        "https://huggingface.co/*",
+        "https://www.semanticscholar.org/*",
+        "https://dl.acm.org/*",
+        "https://ieeexplore.ieee.org/*",
+        "https://link.springer.com/*",
+        "https://www.nature.com/*",
+        "https://www.sciencedirect.com/*",
+        "https://www.biorxiv.org/*"
+      ]
+    }
+  ]
+}

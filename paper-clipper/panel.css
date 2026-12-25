@@ -1,0 +1,67 @@
+:root {
+  --fg: #1f2a36; --muted: #6b7785; --line: #dde3ea; --accent: #24527a; --accent-2: #1b3f5e;
+  --bg: #fff; --soft: #f3f6f9; --ok: #2e7d4f; --err: #a33a2a; --warn: #8a6100;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body {
+  width: 360px; min-height: 120px;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+body.embed { width: auto; }
+.top { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.brand { font-weight: 600; flex: 1; }
+.icon-btn { border: none; background: none; font-size: 18px; line-height: 1; cursor: pointer; color: var(--muted); padding: 2px 6px; border-radius: 4px; }
+.icon-btn:hover, .icon-btn:focus-visible { background: var(--soft); color: var(--fg); }
+main { padding: 10px 12px 12px; }
+.bottom { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px 8px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.bottom label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.muted { color: var(--muted); }
+.small { font-size: 11px; }
+p { margin: 0 0 8px; }
+
+label.field { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 3px; }
+input[type="text"], textarea, select {
+  width: 100%; font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; background: #fff;
+}
+textarea { resize: vertical; min-height: 44px; }
+input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid #8fb3d6; outline-offset: 0; }
+.authors { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 3px; }
+.title-ro { font-weight: 600; margin: 2px 0 2px; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.chip {
+  font: inherit; font-size: 12px; border: 1px solid var(--line); background: var(--soft); color: var(--fg);
+  border-radius: 999px; padding: 2px 9px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chip:disabled { opacity: .6; cursor: default; }
+.empty-cats { font-size: 12px; color: var(--muted); }
+.newcat { display: flex; gap: 6px; margin-top: 6px; }
+.newcat input { flex: 1; }
+
+.row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.row select { width: auto; }
+.row label { display: flex; align-items: center; gap: 4px; }
+
+button.primary, button.secondary {
+  font: inherit; border-radius: 6px; padding: 6px 12px; cursor: pointer; border: 1px solid var(--accent);
+}
+button.primary { background: var(--accent); color: #fff; width: 100%; margin-top: 12px; padding: 8px 12px; font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent-2); }
+button.secondary { background: #fff; color: var(--accent); }
+button:disabled { opacity: .55; cursor: default; }
+
+.badge { display: inline-block; font-size: 12px; font-weight: 600; color: var(--ok); background: #e6f3eb; border-radius: 4px; padding: 1px 7px; margin-bottom: 6px; }
+.tldr { background: var(--soft); border-radius: 6px; padding: 7px 9px; margin-top: 10px; }
+.tldr.pending { color: var(--muted); }
+.tldr.failed { color: var(--warn); background: #fbf4e4; }
+.msg { border-radius: 6px; padding: 7px 9px; margin-top: 10px; font-size: 12px; }
+.msg.error { color: var(--err); background: #fbeeec; }
+.msg.info { color: var(--muted); background: var(--soft); }
+.links { margin-top: 10px; display: flex; justify-content: space-between; align-items: center; }
+a, .link { color: var(--accent); cursor: pointer; text-decoration: none; background: none; border: none; font: inherit; padding: 0; }
+a:hover, .link:hover { text-decoration: underline; }
+.spinner { display: inline-block; width: 10px; height: 10px; border: 2px solid #b9c7d6; border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -1px; margin-right: 4px; }
+@keyframes spin { to { transform: rotate(360deg); } }

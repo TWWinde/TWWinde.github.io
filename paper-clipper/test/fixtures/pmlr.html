@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<!-- Trimmed copy of https://proceedings.mlr.press/v202/kim23i.html (fetched 2026-12-25) -->
+<html><head>
+<meta charset="utf-8">
+<title>Refining Generative Process with Discriminator Guidance in Score-based Diffusion Models</title>
+<meta name="description" content="Refining Generative Process with Discriminator Guidance in Score-based Diffusion ModelsDongjun Kim,&nbsp;Yeongmin Kim,&nbsp;Se Jung Kwon,&nbsp;Wanmo Kang,&nb...">
+<meta name="citation_publisher" content="PMLR"/>
+<meta name="citation_title" content="Refining Generative Process with Discriminator Guidance in Score-based Diffusion Models"/>
+<meta name="citation_language" content="en"/>
+<meta name="citation_abstract_html_url" content="https://proceedings.mlr.press/v202/kim23i.html"/>
+<meta name="citation_pdf_url" content="https://proceedings.mlr.press/v202/kim23i/kim23i.pdf">
+<meta name="citation_firstpage" content="16567">
+<meta name="citation_lastpage" content="16598">
+<meta name="citation_author" content="Dongjun Kim">
+<meta name="citation_author" content="Yeongmin Kim">
+<meta name="citation_author" content="Se Jung Kwon">
+<meta name="citation_author" content="Wanmo Kang">
+<meta name="citation_author" content="Il-Chul Moon">
+<meta name="citation_publication_date" content="2023/07/03">
+<meta name="citation_inbook_title" content="International Conference on Machine Learning"/>
+<meta name="citation_conference_title" content="International Conference on Machine Learning"/>
+<meta name="citation_issn" content="2640-3498">
+<meta property="og:title" content="Refining Generative Process with Discriminator Guidance in Score-based Diffusion Models"/>
+<meta property="og:description" content="The proposed method, <b>
+<meta property="og:type" content="article"/>
+<meta property="og:url" content="https://proceedings.mlr.press/v202/kim23i.html"/>
+<meta property="og:image" content="https://proceedings.mlr.press/v202/assets/images/logo-pmlr.png"/>
+<meta property="og:site_name" content="PMLR"/>
+</head><body>
+<h4>Abstract</h4>
+  <div id="abstract" class="abstract">
+    The proposed method, <b>Discriminator Guidance</b>, aims to improve sample generation of pre-trained diffusion models. The approach introduces a discriminator that gives explicit supervision to a denoising sample path whether it is realistic or not. Unlike GANs, our approach does not require joint training of score and discriminator networks. Instead, we train the discriminator after score training, making discriminator training stable and fast to converge. In sample generation, we add an auxiliary term to the pre-trained score to deceive the discriminator. This term corrects the model score to the data score at the optimal discriminator, which implies that the discriminator helps better score estimation in a complementary way. Using our algorithm, we achive state-of-the-art results on ImageNet 256x256 with FID 1.83 and recall 0.64, similar to the validation data’s FID (1.68) and recall (0.66). We release the code at https://github.com/alsdudrla10/DG.
+  </div>
+</body></html>

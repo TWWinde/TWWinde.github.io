@@ -1,0 +1,87 @@
+---
+permalink: /papers/
+title: "文献库"
+layout: default
+sitemap: false
+---
+{% include base_path %}
+<meta name="robots" content="noindex, nofollow">
+<link rel="stylesheet" href="{{ base_path }}/assets/css/papers.css?v={{ site.time | date: '%s' }}">
+
+<div id="papers" class="pp" data-api="{{ site.notes_api }}" lang="zh-CN">
+  <section class="pp-signin" id="pp-signin" hidden>
+    <div class="pp-signin__card">
+      <h1>文献库</h1>
+      <p>私人论文收藏、分类与中文总结,保存在我自己的 GitHub 仓库里。</p>
+      <button type="button" class="pp-btn pp-btn--primary" id="pp-login">用 GitHub 登录</button>
+      <p class="pp-signin__error" id="pp-signin-error" hidden></p>
+    </div>
+  </section>
+
+  <section class="pp-app" id="pp-app" hidden>
+    <aside class="pp-side" id="pp-side" aria-label="筛选">
+      <div class="pp-side__head">
+        <span class="pp-side__title">文献库</span>
+        <button type="button" class="pp-btn pp-btn--icon pp-only-narrow" id="pp-side-close" aria-label="关闭筛选">&times;</button>
+      </div>
+      <nav class="pp-filters" id="pp-filters" aria-label="筛选论文"></nav>
+      <div class="pp-side__foot">
+        <div class="pp-ext" id="pp-ext" data-kind="none">未检测到插件</div>
+        <div class="pp-side__user">
+          <span id="pp-user"></span>
+          <button type="button" class="pp-link" id="pp-logout">退出登录</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="pp-main" id="pp-main">
+      <header class="pp-top">
+        <form class="pp-add" id="pp-add" autocomplete="off">
+          <button type="button" class="pp-btn pp-btn--icon pp-only-narrow" id="pp-side-open" aria-label="显示筛选">&#9776;</button>
+          <input type="text" inputmode="url" id="pp-add-url" class="pp-input pp-add__url" placeholder="粘贴论文链接(arXiv、OpenReview、DOI 或任意网址)" aria-label="论文链接" spellcheck="false">
+          <button type="submit" class="pp-btn pp-btn--primary" id="pp-add-btn">添加</button>
+          <label class="pp-check pp-add__ai" id="pp-add-ai-wrap"><input type="checkbox" id="pp-add-ai" checked> 生成中文总结</label>
+        </form>
+        <div class="pp-tools">
+          <input type="search" id="pp-search" class="pp-input pp-tools__search" placeholder="搜索标题、作者、会议、一句话总结" aria-label="搜索论文">
+          <select id="pp-sort" class="pp-input pp-tools__sort" aria-label="排序">
+            <option value="added">最近添加</option>
+            <option value="year">年份</option>
+            <option value="title">标题</option>
+          </select>
+        </div>
+        <div class="pp-listhead"><span id="pp-filter-name"></span><span id="pp-count"></span></div>
+      </header>
+      <ul class="pp-list" id="pp-list" aria-label="论文列表"></ul>
+    </main>
+
+    <aside class="pp-detail" id="pp-detail" aria-label="论文详情" hidden>
+      <div class="pp-detail__bar">
+        <button type="button" class="pp-btn pp-detail__back" id="pp-detail-back">&lsaquo; 返回列表</button>
+        <span class="pp-detail__spacer"></span>
+        <button type="button" class="pp-btn pp-btn--icon pp-detail__close" id="pp-detail-close" aria-label="关闭详情" title="关闭(Esc)">&times;</button>
+      </div>
+      <div class="pp-detail__scroll" id="pp-detail-body"></div>
+    </aside>
+  </section>
+
+  <dialog class="pp-dialog" id="pp-cat-dialog" aria-labelledby="pp-cat-heading">
+    <form method="dialog" class="pp-dialog__body" id="pp-cat-form">
+      <h2 id="pp-cat-heading">管理分类</h2>
+      <ul class="pp-catedit" id="pp-cat-list"></ul>
+      <div class="pp-catedit__add">
+        <input type="text" class="pp-input" id="pp-cat-new" placeholder="新分类名称" maxlength="60" aria-label="新分类名称">
+        <button type="button" class="pp-btn" id="pp-cat-add">添加</button>
+      </div>
+      <p class="pp-dialog__error" id="pp-cat-error" hidden></p>
+      <div class="pp-dialog__actions">
+        <button type="button" class="pp-btn" id="pp-cat-cancel">取消</button>
+        <button type="button" class="pp-btn pp-btn--primary" id="pp-cat-save">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="pp-toasts" id="pp-toasts" aria-live="polite"></div>
+</div>
+
+<script src="{{ base_path }}/assets/js/papers.js?v={{ site.time | date: '%s' }}"></script>

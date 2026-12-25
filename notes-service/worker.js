@@ -35,6 +35,8 @@
  * Bindings (wrangler.toml): optional HANYU_AI_LIMITER (rate limiting)
  */
 
+import { papersApi } from "./papers.js";
+
 const GH_API = "https://api.github.com";
 const MAX_NOTE_BYTES = 1_000_000;
 const MAX_IMAGE_BYTES = 5_000_000;
@@ -65,7 +67,7 @@ const HANYU_AUDIO_CACHE_SECONDS = 600;
 const HANYU_HEADERS = { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const origin = request.headers.get("Origin");
     const cors = corsHeaders(origin, env);
@@ -88,6 +90,13 @@ export default {
         }
       }
       return withHeaders(res, { ...(cors || {}), ...HANYU_HEADERS });
+    }
+
+    if (url.pathname === "/papers" || url.pathname.startsWith("/papers/")) {
+      // Literature library (papers.js). Bearer tokens only; papers.js applies its own origin rule
+      // (CORS-allowed origins, no origin, or chrome-extension://) and never throws.
+      const res = await papersApi(request, url, env, ctx, { verifySigned, signSession, corsAllowed: Boolean(cors) });
+      return withHeaders(res, { ...(cors || {}), "X-Robots-Tag": "noindex, nofollow" });
     }
 
     try {
