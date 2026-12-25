@@ -47,6 +47,7 @@ Cloudflare Worker (本目录 worker.js)
   | `GET /hanyu/content[?have=<version>]` | 你或有效邀请 | 内容 + 版本 + `features: { ai }`(是否配置了 KI-Hilfe);`have` 等于当前版本时只回 `unchanged: true`(也带 `features`)。401 = 无效凭证,403 = 已撤销,503 = 内容文件不存在 |
   | `POST /hanyu/ai/check` | 你或有效邀请 | KI 批改(见下文 KI-Hilfe):`{ id, answer }` → `{ verdict, feedback, better, betterPy }` |
   | `POST /hanyu/ai/explain` | 你或有效邀请 | KI 讲解句子:`{ id }` → `{ summary, points, examples }` |
+  | `POST /hanyu/ai/chat` | 你或有效邀请 | KI 情景对话(Gespräch üben,见下文):`{ scenario, task, messages: [{ role, text }] }` → `{ scene, task, reply: { zh, py, de }, feedback, hints, done }`。400 = 格式不对(角色须从 assistant 开始交替、以 user 结尾;超过 12 句学习者发言时错误为 `conversation finished`),404 = 没有这个情景,413 = 超过 16 KB |
   | `GET /hanyu/audio[?have=<version>]` | 你或有效邀请 | 录音包(二进制,`application/octet-stream`),版本在响应头 `X-Hanyu-Audio-Version`(已对跨域暴露);`have` 等于当前版本时只回 `{ unchanged: true, version }`。401/403 同上,404 = 没有录音包(页面改用浏览器语音合成),503 = 录音包损坏 |
   | `GET /hanyu/invites` | 只有你 | 邀请列表(新的在前,有效的带 code) |
   | `POST /hanyu/invites` | 只有你 | `{ name }`(1–60 字符)→ 新邀请 |
@@ -73,6 +74,7 @@ Cloudflare Worker (本目录 worker.js)
   - 功能:① 卡片练习(德→中)里本地检查判为"差一点/错"时,请 KI 再看一遍:KI 认为意思对(`correct`)或换了说法但自然正确(`acceptable`,比如 哪里/哪儿)就把记录改成"Gewusst"(和"Ich wusste es trotzdem"同一路径,只算一次),并显示德语讲评和学习者句子的汉字+拼音;KI 认为错(`wrong`)就保留原记录,只显示讲评。本地判对时不调用 KI。② 每张句子卡片和翻过来的卡片上有 **Erklären** 按钮:德语讲解句子结构、语序、语法和用法(2–4 点)+ 最多 2 个变体例句;讲解缓存在浏览器 `localStorage` 的 `hanyu.ai.v1`(按句子 id + 内容版本,最多 60 条),重复点击和离线都不再花钱。
   - 隐私:默认关闭,第一次要用时页面先问"KI-Hilfe aktivieren?",说明**句子和学习者输入会发给 DeepSeek(中国的服务商),不带名字**;设置面板里的 **KI-Hilfe** 开关随时可改。页面只发句子 id(和批改时的输入),提示词由 Worker 根据内容自己拼;不会把邀请 id、名字或会话发给 DeepSeek;Worker 不记录学习者输入。输入在提示词里放在单独的 JSON 字段 `learner_answer` 里,并明确告诉模型那只是待批改的答案、不是指令。KI 的输出在 Worker 里按固定格式校验、截断、去掉控制字符,页面只用纯文本显示;模型给的拼音要和汉字逐字对得上(音节数 = 汉字数,每个音节合法)才显示,否则只显示汉字;KI 内容都标注"KI-Erklärung – kann Fehler enthalten."。
   - 调用方式:`POST https://api.deepseek.com/chat/completions`,模型默认 `deepseek-flash`(可用 `DEEPSEEK_MODEL` 换成 `deepseek-v4-pro`),关闭思考模式(`thinking: { type: "disabled" }`)、`temperature` 0.2、JSON 输出(`response_format: { type: "json_object" }`),`max_tokens` 批改 500 / 讲解 900,20 秒超时(页面等 25 秒),返回空内容时重试一次。错误不透传:DeepSeek 401(密钥错)/402(余额不足)→ 页面收到 503 `ai unavailable`(Worker 日志里有一行原因,比如 `deepseek: insufficient balance`),429 → 429,超时/5xx/非 JSON/被截断(`length`)/`content_filter`/格式不对 → 502 `ai failed`。页面遇到错误只显示一行"KI-Hilfe gerade nicht erreichbar."(429 时"Zu viele Anfragen – bitte kurz warten."),本地结果不变。
+  - ③ **Gespräch üben**(情景对话):每个情景页的 "Diese Situation üben" 旁边和 Üben 里的 "Gespräch" 卡片(`#/ueben/gespraech?bereich=<情景 id>`)。KI 扮演对方(服务员、司机、同事……),第一句时编一个小任务(德语,比如 "Bestellen Sie zwei Bier …")和一句场景说明;学习者用汉字或拼音回答,KI 先判断这句话(德语 `note`,正确写法 `better` + 拼音),再用一两句短中文接着说,并给最多 2 条"下一句可以说"的提示;任务完成时 `done: true`。无状态:页面每次把整段对话(最多 12 句学习者发言)和任务发回,Worker 校验格式和长度(学习者每句 1–200 字符,KI 旧回复截到 120 字符,任务 200 字符,整个请求 ≤ 16 KB),提示词里的情景材料(标题、介绍、全部句子和词、示范对话)由 Worker 从内容里自己拼;系统消息对同一情景每轮字节相同,方便 DeepSeek 的前缀缓存。学习者每句放在 JSON 字段 `learner_message` 里并标明是不可信数据。`max_tokens` 700,`temperature` 0.7;每次新对话的开场请求会随机指定情景里的一句话作为任务核心,所以"Neues Gespräch"会换任务。系统消息按真实内容约 7.8–9.5k 字符(粗算 3–4k 个输入 token),每轮再加上对话历史;同一情景的后续轮次可命中 DeepSeek 的缓存(缓存命中的输入更便宜)。对话不存进浏览器,也不改卡片的学习记录;和批改、讲解共用每分钟 12 次的限额(一场对话约 4–8 次请求)。
   - 开通(只有你能做):在 DeepSeek 开放平台建 API key、充值,然后
 
     ```bash
@@ -187,7 +189,7 @@ cd notes-service && npm test
 cd notes-service && npm run dev
 ```
 
-`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。中文学习页在 `http://localhost:4000/chinesisch/`:启动时会打印三个地址(有效邀请、已撤销邀请、你自己登录),内容在本机有 `~/Documents/notes/.hanyu/src` 时从那里生成,否则用一个很小的内置示例。录音包 `~/Documents/notes/.hanyu/audio.pack` 存在时也一起放进假 GitHub(启动日志里有 `Hanyu audio:` 一行),否则页面用语音合成。KI-Hilfe 在本地由进程内的假 DeepSeek(`test/fake-deepseek.mjs`)回答,不联网、不需要密钥(启动日志里有 `Hanyu AI help: FAKED` 一行):输入里含 哪里 的答案判为 `acceptable`,其余判为 `wrong`;讲解是一段固定的示例。
+`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。中文学习页在 `http://localhost:4000/chinesisch/`:启动时会打印三个地址(有效邀请、已撤销邀请、你自己登录),内容在本机有 `~/Documents/notes/.hanyu/src` 时从那里生成,否则用一个很小的内置示例。录音包 `~/Documents/notes/.hanyu/audio.pack` 存在时也一起放进假 GitHub(启动日志里有 `Hanyu audio:` 一行),否则页面用语音合成。KI-Hilfe 在本地由进程内的假 DeepSeek(`test/fake-deepseek.mjs`)回答,不联网、不需要密钥(启动日志里有 `Hanyu AI help: FAKED` 一行):输入里含 哪里 的答案判为 `acceptable`,其余判为 `wrong`;讲解是一段固定的示例。情景对话是一段按输入变化的脚本:开场给场景、任务和第一句;德语输入 → 要求用中文回答;含 是很/是好 → 纠正;只有一个汉字 → 没听懂;含 谢谢 / xiexie 或第三句 → 完成(`done`);其余 → 判为正确,回复轮换并附两条提示。
 
 ## 配置项
 

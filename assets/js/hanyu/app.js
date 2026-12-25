@@ -607,8 +607,40 @@
     return { v: 1, items: out };
   }
 
+  /* Role-play conversation ("Gespräch üben"): one Worker answer -> what the page renders, or null.
+     first: the opening call (scene + task required, no feedback). */
+  var CHAT_TURNS = 12, CHAT_INPUT_MAX = 200;
+  function aiChatItem(o, max) {
+    if (!o || typeof o !== "object") return null;
+    var zh = aiText(o.zh, max), de = aiText(o.de, 240);
+    if (!hasCJK(zh) || !de) return null;
+    return { zh: zh, py: aiText(o.py, 280), de: de };
+  }
+  function aiChatData(d, first) {
+    if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+    var reply = aiChatItem(d.reply, 100);
+    if (!reply) return null;
+    var out = { scene: "", task: "", reply: reply, feedback: null, hints: [], done: false };
+    if (first) {
+      out.scene = aiText(d.scene, 320); out.task = aiText(d.task, 220);
+      if (!out.scene || !out.task) return null;
+    } else {
+      var f = d.feedback;
+      if (!f || typeof f !== "object" || typeof f.ok !== "boolean") return null;
+      var better = aiText(f.better, 100);
+      if (!hasCJK(better)) better = "";
+      out.feedback = { ok: f.ok, note: aiText(f.note, 450), better: better, betterPy: better ? aiText(f.betterPy, 280) : "" };
+      out.done = d.done === true;
+    }
+    if (!out.done && Array.isArray(d.hints)) {
+      out.hints = d.hints.map(function (x) { return aiChatItem(x, 80); }).filter(Boolean).slice(0, 2);
+    }
+    return out;
+  }
+
   var pure = {
     aiPinyinOk: aiPinyinOk, aiCheckData: aiCheckData, aiExplainData: aiExplainData, aiCacheKey: aiCacheKey, aiCacheAdd: aiCacheAdd,
+    aiChatData: aiChatData, CHAT_TURNS: CHAT_TURNS,
     stripTones: stripTones, toneOf: toneOf, placeTone: placeTone, toneVariants: toneVariants,
     segmentWord: segmentWord, pinyinTokens: pinyinTokens, syllableCount: syllableCount,
     normalize: normalize, numberToChinese: numberToChinese, INTERVALS: INTERVALS,
@@ -1270,6 +1302,8 @@
       speak: speak, stop: stop, sequence: sequence, available: !!synth, checkNotice: checkNotice,
       /* a recording exists for exactly this text (generated sentences normally have none) */
       hasClip: function (text) { return packState === "ready" && hasClip(text); },
+      /* a Chinese speech-synthesis voice was found on this device */
+      hasVoice: function () { return !!(synth && voice); },
       /* for the "Ton testen" status line */
       diagnose: function () { return diagnose(""); },
       SEQ_GAP: SEQ_GAP, SEQ_GAP_CAREFUL: SEQ_GAP_CAREFUL,
@@ -1337,7 +1371,8 @@
     offline: "KI-Hilfe gerade nicht erreichbar.",
     rate: "Zu viele Anfragen – bitte kurz warten.",
     mark: "KI-Erklärung – kann Fehler enthalten.",
-    markCheck: "KI-Prüfung – kann Fehler enthalten."
+    markCheck: "KI-Prüfung – kann Fehler enthalten.",
+    markChat: "KI-Gespräch – kann Fehler enthalten."
   };
   /* The feature flag of the content on screen (false without the gate, e.g. a standalone page). */
   function aiFeature() {
@@ -1768,7 +1803,8 @@
       } else if (top === "baukasten") viewPatterns();
       else if (top === "aussprache") viewPronunciation();
       else if (top === "ueben") {
-        if (route.parts[1]) viewSession(route.parts[1], route.query.bereich || "alle"); else viewPicker(route.query.bereich || "alle");
+        if (route.parts[1] === "gespraech") viewChat(route.query.bereich || "");
+        else if (route.parts[1]) viewSession(route.parts[1], route.query.bereich || "alle"); else viewPicker(route.query.bereich || "alle");
       } else {
         els.view.appendChild(msg("Diese Seite gibt es nicht. Hier geht es zu den Situationen:"));
         viewHome();
@@ -1883,7 +1919,8 @@
         h("h2", { class: "hy-h2", text: sc.title }),
         h("p", { class: "hy-scenhead__label" }, [zhEl("span", sc.zh), " ", pyEl("span", sc.py)])
       ]),
-      h("a", { class: "hy-btn hy-btn--primary", href: "#/ueben?bereich=" + encodeURIComponent(sc.id), text: "Diese Situation üben" })
+      h("a", { class: "hy-btn hy-btn--primary", href: "#/ueben?bereich=" + encodeURIComponent(sc.id), text: "Diese Situation üben" }),
+      chatLink(sc)
     ]));
     if (sc.intro) v.appendChild(h("p", { class: "hy-intro", text: sc.intro }));
 
@@ -1905,8 +1942,15 @@
     }
     v.appendChild(h("div", { class: "hy-footer-actions" }, [
       h("a", { class: "hy-btn hy-btn--primary", href: "#/ueben?bereich=" + encodeURIComponent(sc.id), text: "Diese Situation üben" }),
+      chatLink(sc),
       h("a", { class: "hy-btn", href: "#/situationen", text: "Alle Situationen" })
     ]));
+  }
+
+  /* "Gespräch üben" for scenario sc (only with the AI feature, and only for scenarios with phrases). */
+  function chatLink(sc) {
+    if (!aiFeature() || !sc || !sc.phrases.length) return null;
+    return h("a", { class: "hy-btn hy-chat__link", href: "#/ueben/gespraech?bereich=" + encodeURIComponent(sc.id) }, [icon("chat"), h("span", { class: "hy-btn__text", text: "Gespräch üben" })]);
   }
 
   function dialogSection(dialog) {
@@ -2304,6 +2348,15 @@
           ? h("a", { class: "hy-card hy-mode", href: "#/ueben/" + m + "?bereich=" + encodeURIComponent(scope) }, inner)
           : h("div", { class: "hy-card hy-mode is-disabled", "aria-disabled": "true" }, inner));
       });
+      if (aiFeature()) {
+        var csc = chatScenario(scope);
+        grid.appendChild(h("a", { class: "hy-card hy-mode hy-mode--chat", href: "#/ueben/gespraech" + (csc ? "?bereich=" + encodeURIComponent(csc.id) : "") }, [
+          h("span", { class: "hy-mode__icon", "aria-hidden": "true", text: "💬" }),
+          h("span", { class: "hy-mode__title", text: "Gespräch" }),
+          h("span", { class: "hy-mode__desc", text: "Die KI spielt Ihr Gegenüber, Sie antworten auf Chinesisch – mit Korrektur." }),
+          h("span", { class: "hy-mode__count", text: csc ? "Situation: " + csc.title : "Situation auswählen" })
+        ]));
+      }
     }
     sel.addEventListener("change", function () {
       scope = sel.value;
@@ -2311,6 +2364,314 @@
       fill();
     });
     fill();
+  }
+
+  /* ---------- view: role-play conversation with the AI ("Gespräch üben") ---------- */
+  /* Nothing of a conversation is stored: it lives in this view and is gone when the view is left. */
+  function chatScenario(id) {
+    var sc = SCEN_BY_ID[id];
+    return sc && sc.phrases.length ? sc : null;
+  }
+  /* Scroll so that `tail` (input row or end card) is visible above the phone tab bar, without pushing
+     the head bubble under the site header. heads: candidates, most wanted first (the learner's message
+     with its correction, then the newest reply); the first one that fits together with tail is kept in view. */
+  function revealChat(heads, tail) {
+    setTimeout(function () {
+      heads = [].concat(heads).filter(Boolean);
+      if (!heads.length || !tail || !tail.getBoundingClientRect || !document.documentElement.contains(tail)) return;
+      var vh = global.innerHeight || document.documentElement.clientHeight, bar = 0, top = 12;
+      try {
+        var tb = ROOT.querySelector(".hy-tabs");
+        if (tb && global.getComputedStyle(tb).position === "fixed") bar = tb.getBoundingClientRect().height;
+        var mh = document.querySelector(".masthead");
+        if (mh) {
+          var pos = global.getComputedStyle(mh).position;
+          if (pos === "fixed" || pos === "sticky") top = Math.max(top, mh.getBoundingClientRect().bottom + 8);
+        }
+      } catch (e) { /* keep the defaults */ }
+      var tr = tail.getBoundingClientRect(), room = vh - bar - top - 14, head = heads[heads.length - 1];
+      for (var i = 0; i < heads.length; i++) {
+        if (tr.bottom - heads[i].getBoundingClientRect().top <= room) { head = heads[i]; break; }
+      }
+      var hr = head.getBoundingClientRect();
+      var over = tr.bottom + 14 - (vh - bar);
+      if (over > 0) scrollPage(Math.max(0, Math.min(over, hr.top - top)));
+      else if (hr.top < top) scrollPage(hr.top - top);
+    }, 40);
+  }
+
+  function viewChat(scope) {
+    var v = els.view;
+    var sc = chatScenario(scope);
+    v.appendChild(h("a", { class: "hy-back", href: "#/ueben" + (sc ? "?bereich=" + encodeURIComponent(sc.id) : "") }, [icon("back"), "Übersicht"]));
+    if (!aiFeature()) {
+      v.appendChild(h("h2", { class: "hy-h2", text: "Gespräch üben" }));
+      v.appendChild(msg("Gespräche mit der KI sind hier nicht verfügbar."));
+      v.appendChild(h("a", { class: "hy-btn", href: "#/ueben", text: "Zur Übersicht" }));
+      return;
+    }
+    if (!sc) {
+      v.appendChild(h("h2", { class: "hy-h2", text: "Gespräch üben" }));
+      v.appendChild(h("p", { class: "hy-intro", text: "Die KI spielt Ihr Gegenüber in einer Alltagssituation – Kellner, Taxifahrerin, Kollege … Sie bekommen eine kleine Aufgabe und antworten auf Chinesisch, in Schriftzeichen oder Pinyin. Zu jeder Antwort gibt es eine kurze Korrektur. Bitte wählen Sie eine Situation:" }));
+      var pick = h("div", { class: "hy-chatpick" });
+      SCENARIOS.forEach(function (x) {
+        if (!x.phrases.length) return;
+        pick.appendChild(h("a", { class: "hy-card hy-chatpick__item", href: "#/ueben/gespraech?bereich=" + encodeURIComponent(x.id) }, [
+          h("span", { class: "hy-chatpick__icon", "aria-hidden": "true", text: x.icon }), h("span", { class: "hy-chatpick__title", text: x.title })
+        ]));
+      });
+      v.appendChild(pick);
+      return;
+    }
+
+    var s = { mode: "gespraech", onKey: null, redraw: null };
+    session = s;
+    var cur = null;            /* the conversation on screen; a reply for any other one is ignored */
+    var sentOnce = false;      /* the keyboard hint is shown until the first message is sent */
+    var uid = 0;
+
+    /* ---- header ---- */
+    var sceneEl = h("p", { class: "hy-chat__scene", hidden: true });
+    var taskText = h("span", { class: "hy-chat__tasktext" });
+    var taskEl = h("div", { class: "hy-chat__task", hidden: true }, [h("strong", { text: "Ihre Aufgabe: " }), taskText]);
+    var countEl = h("p", { class: "hy-chat__count" });
+    v.appendChild(h("div", { class: "hy-session__head hy-chat__head" }, [
+      h("div", {}, [
+        h("span", { class: "hy-eyebrow", text: "Gespräch üben" }),
+        h("h2", { class: "hy-h2", text: sc.title })
+      ]),
+      countEl
+    ]));
+    var top = h("div", { class: "hy-chat__top", hidden: true }, [h("p", { class: "hy-ai__mark", text: AI_MSG.markChat }), sceneEl, taskEl]);
+    var consentHost = h("div", { class: "hy-chat__consent" });
+    var log = h("div", { class: "hy-chat hy-chat--live", role: "log", "aria-label": "Gesprächsverlauf" });
+    var statusEl = h("div", { class: "hy-chat__status", "aria-live": "polite" });
+
+    /* ---- hints ---- */
+    var hintId = "hy-chat-hints";
+    var hintBtn = h("button", { type: "button", class: "hy-btn hy-btn--small hy-ai__btn hy-chat__hintbtn", "aria-expanded": "false", "aria-controls": hintId, text: "Tipp zeigen" });
+    var hintPanel = h("div", { class: "hy-ai hy-chat__hints", id: hintId, hidden: true });
+    var hintBox = h("div", { class: "hy-chat__hintbox", hidden: true }, [hintBtn, hintPanel]);
+    hintBtn.addEventListener("click", function () {
+      var open = hintPanel.hidden;
+      hintPanel.hidden = !open;
+      hintBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      hintBtn.textContent = open ? "Tipp ausblenden" : "Tipp zeigen";
+    });
+
+    /* ---- input (same field as the typed flashcard answer) ---- */
+    var inputId = "hy-chat-input";
+    var input = h("input", {
+      type: "text", id: inputId, class: "hy-input hy-answer__input", lang: "zh-CN", placeholder: "汉字 (hànzì) oder Pinyin",
+      autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "send",
+      maxlength: String(CHAT_INPUT_MAX + 50), "aria-describedby": inputId + "-hint"
+    });
+    var sendBtn = h("button", { type: "button", class: "hy-btn hy-btn--primary hy-answer__check", text: "Senden" });
+    var kbHint = h("p", { class: "hy-answer__hint", id: inputId + "-hint", text: "Schriftzeichen oder Pinyin, Töne freiwillig (nǐ hǎo oder ni3 hao3). Eine chinesische Tastatur lässt sich in den Einstellungen Ihres Geräts hinzufügen." });
+    var inputBox = h("div", { class: "hy-answer hy-chat__input", hidden: true }, [
+      h("label", { class: "hy-label hy-answer__label", for: inputId, text: "Ihre Antwort auf Chinesisch" }),
+      h("div", { class: "hy-answer__row" }, [input, sendBtn]),
+      kbHint
+    ]);
+    var composing = false;
+    input.addEventListener("compositionstart", function () { composing = true; });
+    input.addEventListener("compositionend", function () { composing = false; });
+    input.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229 || composing) return;   /* Enter that confirms an IME candidate */
+      if (e.key === "Enter") { e.preventDefault(); send(); }
+    });
+    sendBtn.addEventListener("click", function () { send(); });
+
+    var endHost = h("div", { class: "hy-chat__endhost" });
+    append(v, [top, consentHost, log, statusEl, hintBox, inputBox, endHost]);
+
+    function live() { return session === s; }
+    function updateCount() {
+      var n = cur ? cur.turns : 0;
+      countEl.textContent = n + " / " + CHAT_TURNS;
+      countEl.setAttribute("aria-label", "Antworten: " + n + " von " + CHAT_TURNS);
+    }
+    function setBusy(on) {
+      if (cur) cur.busy = on;
+      input.disabled = on;
+      sendBtn.disabled = on;
+      if (on) aiStatus(statusEl, "… schreibt", "is-busy");
+      else clear(statusEl);
+    }
+    function focusInput() {
+      if (inputBox.hidden || input.disabled) return;
+      try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); }
+    }
+    function setHints(list) {
+      clear(hintPanel);
+      hintPanel.hidden = true;
+      hintBtn.setAttribute("aria-expanded", "false");
+      hintBtn.textContent = "Tipp zeigen";
+      hintBox.hidden = !list.length;
+      if (!list.length) return;
+      hintPanel.appendChild(h("p", { class: "hy-ai__sub", text: list.length === 1 ? "Das könnten Sie sagen" : "Das könnten Sie zum Beispiel sagen" }));
+      hintPanel.appendChild(h("div", { class: "hy-ai__examples" }, list.map(function (x) {
+        var take = h("button", { type: "button", class: "hy-btn hy-btn--small hy-chat__take", "aria-label": "„" + x.zh + "“ ins Eingabefeld übernehmen", text: "Übernehmen" });
+        take.addEventListener("click", function () {
+          if (!cur || cur.busy || inputBox.hidden) return;
+          input.value = x.zh;      /* the learner still sends it themselves */
+          focusInput();
+        });
+        return h("div", { class: "hy-ai__ex hy-chat__hint" }, [aiZhBlock(x.zh, x.py), h("p", { class: "hy-ai__de", text: x.de }), take]);
+      })));
+    }
+    function botBubble(item) {
+      uid++;
+      var deId = "hy-chat-de-" + uid;
+      var body = h("div", { class: "hy-bubble__body" }, [zhEl("p", item.zh, "hy-bubble__zh")]);
+      if (aiPinyinOk(item.zh, item.py)) body.appendChild(pyEl("p", item.py));
+      var de = h("p", { class: "hy-chat__de", id: deId, text: item.de, hidden: true });
+      var tr = h("button", { type: "button", class: "hy-btn hy-btn--small hy-btn--ghost hy-chat__tr", "aria-expanded": "false", "aria-controls": deId, text: "Übersetzung" });
+      tr.addEventListener("click", function () {
+        de.hidden = !de.hidden;
+        tr.setAttribute("aria-expanded", de.hidden ? "false" : "true");
+      });
+      var tools = h("div", { class: "hy-chat__tools" }, [tr]);
+      if (Speech.hasClip(item.zh) || Speech.hasVoice()) tools.appendChild(playBtn(item.zh, { cls: "hy-chat__play" }));
+      append(body, [tools, de]);
+      var el = h("div", { class: "hy-bubble hy-bubble--a hy-chat__bot" }, [
+        h("span", { class: "hy-bubble__who", "aria-label": "Gegenüber", text: "KI" }), body
+      ]);
+      log.appendChild(el);
+      return el;
+    }
+    function myBubble(text) {
+      var fb = h("div", { class: "hy-chat__fb" });
+      var el = h("div", { class: "hy-bubble hy-bubble--b hy-chat__me is-pending" }, [
+        h("span", { class: "hy-bubble__who", "aria-label": "Sie", text: "Sie" }),
+        h("div", { class: "hy-bubble__body" }, [h("p", { class: "hy-chat__mine", lang: hasCJK(text) ? "zh-Hans" : null, text: text }), fb])
+      ]);
+      log.appendChild(el);
+      return { el: el, fb: fb };
+    }
+    function showFeedback(host, text, f) {
+      clear(host);
+      if (!f) return;
+      if (f.ok) {
+        host.appendChild(h("p", { class: "hy-chat__ok" }, [icon("check"), h("span", { text: "Verständlich." })]));
+        if (f.note) host.appendChild(h("p", { class: "hy-chat__note", text: f.note }));
+      } else {
+        host.appendChild(h("p", { class: "hy-chat__note is-bad", text: f.note || "Das war noch nicht ganz richtig." }));
+      }
+      if (f.better && stripPunct(f.better) !== stripPunct(text)) {
+        host.appendChild(h("p", { class: "hy-ai__label", text: f.ok ? (hasCJK(text) ? "Noch besser:" : "In Schriftzeichen:") : "Besser:" }));
+        host.appendChild(aiZhBlock(f.better, f.betterPy));
+      }
+    }
+    function endCard(c, done) {
+      inputBox.hidden = true;
+      hintBox.hidden = true;
+      clear(endHost);
+      var again = h("button", { type: "button", class: "hy-btn hy-btn--primary", text: "Neues Gespräch" });
+      again.addEventListener("click", function () { begin(); });
+      var card = h("div", { class: "hy-card hy-result hy-chat__end" + (done ? " is-done" : "") }, [
+        h("p", { class: "hy-chat__endtitle", text: done ? "Geschafft!" : "Das Gespräch ist zu Ende." }),
+        h("p", { class: "hy-chat__endtext", text: done ? "Aufgabe erfüllt: " + c.task
+          : "Sie haben alle " + CHAT_TURNS + " Antworten geschrieben – die Aufgabe ist noch offen. Versuchen Sie es mit einem neuen Gespräch. Die Aufgabe war: " + c.task }),
+        h("div", { class: "hy-footer-actions" }, [again, h("a", { class: "hy-btn", href: "#/situationen/" + encodeURIComponent(sc.id), text: "Zur Situation" })])
+      ]);
+      endHost.appendChild(card);
+      try { again.focus({ preventScroll: true }); } catch (e) { again.focus(); }
+      return card;
+    }
+    function failed(r, retry) {
+      clear(statusEl);
+      statusEl.appendChild(h("p", { class: "hy-ai__status is-quiet", text: r && !r.ok ? aiErrorText(r) : AI_MSG.offline }));
+      if (retry) {
+        var b = h("button", { type: "button", class: "hy-btn hy-btn--small hy-ai__btn", text: "Erneut versuchen" });
+        b.addEventListener("click", retry);
+        statusEl.appendChild(h("div", { class: "hy-ai__btns" }, b));
+      }
+    }
+
+    /* ---- conversation ---- */
+    function begin() {
+      if (!live()) return;
+      cur = null;
+      clear(log); clear(endHost); clear(statusEl); clear(consentHost);
+      top.hidden = true; sceneEl.hidden = true; taskEl.hidden = true;
+      inputBox.hidden = true; hintBox.hidden = true;
+      input.value = ""; input.disabled = false; sendBtn.disabled = false;
+      updateCount();
+      if (state.settings.ai !== true) {
+        aiConsent(consentHost, start, function () {
+          var again = h("button", { type: "button", class: "hy-btn hy-btn--small hy-ai__btn", text: "KI-Hilfe aktivieren" });
+          again.addEventListener("click", begin);
+          append(consentHost, [
+            h("p", { class: "hy-ai__status is-quiet", text: "Ohne KI-Hilfe ist ein Gespräch nicht möglich." }),
+            h("div", { class: "hy-ai__btns" }, [again, h("a", { class: "hy-btn hy-btn--small", href: "#/situationen/" + encodeURIComponent(sc.id), text: "Zur Situation" })])
+          ]);
+        });
+        return;
+      }
+      start();
+    }
+    function start() {
+      if (!live()) return;
+      var c = cur = { task: "", scene: "", msgs: [], turns: 0, busy: false, done: false };
+      top.hidden = false;
+      setBusy(true);
+      aiCall("chat", { scenario: sc.id, task: "", messages: [] }).then(function (r) {
+        if (!live() || cur !== c) return;
+        setBusy(false);
+        var d = r.ok ? aiChatData(r.data, true) : null;
+        if (!d) { failed(r, start); return; }
+        c.scene = d.scene; c.task = d.task;
+        sceneEl.textContent = d.scene; sceneEl.hidden = false;
+        taskText.textContent = d.task; taskEl.hidden = false;
+        var b = botBubble(d.reply);
+        c.msgs.push({ role: "assistant", text: d.reply.zh });
+        setHints(d.hints);
+        inputBox.hidden = false;
+        focusInput();
+        revealChat(b, inputBox);
+      });
+    }
+    function send() {
+      var c = cur;
+      if (!live() || !c || c.busy || c.done || c.turns >= CHAT_TURNS || inputBox.hidden) return;
+      var text = String(input.value || "").replace(/^\s+|\s+$/g, "");
+      if (!text) { aiStatus(statusEl, "Bitte schreiben Sie zuerst etwas auf Chinesisch.", "is-quiet"); focusInput(); return; }
+      if (text.length > CHAT_INPUT_MAX) { aiStatus(statusEl, "Bitte höchstens " + CHAT_INPUT_MAX + " Zeichen.", "is-quiet"); focusInput(); return; }
+      var mine = myBubble(text);
+      var msgs = c.msgs.concat([{ role: "user", text: text }]);
+      setBusy(true);
+      revealChat(mine.el, statusEl);
+      aiCall("chat", {
+        scenario: sc.id, task: c.task,
+        messages: msgs.map(function (m) { return { role: m.role, text: m.text }; })
+      }).then(function (r) {
+        if (!live() || cur !== c) return;    /* the learner has left or started over */
+        setBusy(false);
+        var d = r.ok ? aiChatData(r.data, false) : null;
+        if (!d) {
+          if (mine.el.parentNode) mine.el.parentNode.removeChild(mine.el);
+          failed(r, null);                   /* the text is still in the input field */
+          focusInput();
+          return;
+        }
+        mine.el.classList.remove("is-pending");
+        showFeedback(mine.fb, text, d.feedback);
+        c.msgs = msgs.concat([{ role: "assistant", text: d.reply.zh }]);
+        c.turns++;
+        updateCount();
+        var b = botBubble(d.reply);
+        input.value = "";
+        if (!sentOnce) { sentOnce = true; kbHint.hidden = true; }
+        /* the end card (with its buttons) matters more than the learner's own bubble */
+        if (d.done) { c.done = true; revealChat(b, endCard(c, true)); return; }
+        if (c.turns >= CHAT_TURNS) { revealChat(b, endCard(c, false)); return; }
+        setHints(d.hints);
+        focusInput();
+        revealChat([mine.el, b], inputBox);
+      });
+    }
+    begin();
   }
 
   /* ---------- practice sessions ---------- */

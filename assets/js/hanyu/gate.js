@@ -3,7 +3,8 @@
    fetches the learning content, sets window.HANYU_DATA and only then injects app.js.
    Owners additionally get an invite admin panel. Afterwards it loads the recorded pronunciation
    (/hanyu/audio, cached in IndexedDB) for app.js: window.HANYU_GATE.audio().
-   Optional AI help (only when the Worker reports features.ai): window.HANYU_GATE.ai(kind, payload).
+   Optional AI help (only when the Worker reports features.ai): window.HANYU_GATE.ai(kind, payload),
+   kind = check | explain | chat.
    Vanilla ES5, no dependencies. Pure helpers are exported for node tests. */
 (function (global) {
   "use strict";
@@ -87,7 +88,7 @@
   }
 
   function aiPath(kind) {
-    return kind === "check" || kind === "explain" ? "/hanyu/ai/" + kind : null;
+    return kind === "check" || kind === "explain" || kind === "chat" ? "/hanyu/ai/" + kind : null;
   }
 
   /* Features object from a /hanyu/content answer (or the cache): only known flags, booleans. */
@@ -560,14 +561,19 @@
      ===================================================================== */
 
   /* Promise of { ok: true, data } or { ok: false, status, reason }; never rejects. The Worker looks the
-     phrase up itself, so payload is only { id } (+ answer for "check"). */
+     phrase up itself, so payload is only { id } (+ answer for "check"). "chat" (role-play conversation)
+     passes { scenario, task, messages } through; the Worker validates it. */
   function aiRequest(kind, payload) {
     var path = aiPath(kind);
     if (!path || !started || !appCred || !appFeatures.ai || !payload || typeof payload !== "object") {
       return Promise.resolve({ ok: false, status: 0, reason: "unavailable" });
     }
-    var body = { id: String(payload.id == null ? "" : payload.id) };
-    if (kind === "check") body.answer = String(payload.answer == null ? "" : payload.answer);
+    var body;
+    if (kind === "chat") body = { scenario: payload.scenario, task: payload.task, messages: payload.messages };
+    else {
+      body = { id: String(payload.id == null ? "" : payload.id) };
+      if (kind === "check") body.answer = String(payload.answer == null ? "" : payload.answer);
+    }
     return request("POST", path, appCred, body, AI_TIMEOUT_MS).then(function (r) {
       if (r.status === 200 && r.data && typeof r.data === "object" && !Array.isArray(r.data)) return { ok: true, data: r.data };
       return { ok: false, status: r.status, reason: aiReason(r.status) };

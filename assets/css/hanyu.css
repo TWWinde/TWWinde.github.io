@@ -522,6 +522,46 @@ html[data-theme="dark"] .hy .hy-fav[aria-pressed="true"] { color: #fbbf24; borde
 .hy-flash__back .hy-ai__wrap { width: 100%; max-width: 34rem; margin: 0 auto; }
 .hy-flash__back .hy-ai__bar { justify-content: center; }
 
+/* role-play conversation with the AI ("Gespräch üben") */
+.hy .hy-chat__link .hy-icon { flex: none; }
+.hy-chat__head { margin-bottom: 0.6rem; }
+.hy-chat__count { font-size: 0.88rem; color: var(--hy-text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hy-chat__top, .hy-chat__consent, .hy-chat__status, .hy-chat__hintbox, .hy-chat__endhost { max-width: 760px; min-width: 0; overflow-wrap: anywhere; }
+.hy-chat__top { margin-bottom: 1rem; }
+.hy-chat__scene { margin-top: 0.3rem !important; font-size: 0.95rem; line-height: 1.55; color: var(--hy-text-muted); }
+.hy-chat__task { margin-top: 0.6rem; padding: 0.7rem 0.9rem; line-height: 1.55; color: var(--hy-text); background: var(--hy-accent-soft); border: 1px solid var(--hy-accent); border-radius: 10px; }
+.hy-chat--live { margin-bottom: 0.3rem; }
+.hy-chat--live .hy-bubble__body { overflow-wrap: anywhere; }
+.hy-chat__tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-top: 0.35rem; }
+.hy .hy-chat__tr { min-height: 44px; padding-left: 0.55rem; padding-right: 0.55rem; }
+.hy .hy-chat__play { width: 44px; height: 44px; margin-top: 0; }
+.hy-chat__de { margin-top: 0.2rem !important; font-size: 0.92rem; color: var(--hy-text-muted); }
+.hy-chat__mine { font-size: 1.1rem; line-height: 1.45; color: var(--hy-text); font-family: var(--hy-sans), var(--hy-cjk); }
+.hy-chat__me.is-pending .hy-bubble__body { opacity: 0.7; }
+.hy-chat__fb:empty { display: none; }
+.hy-chat__fb { margin-top: 0.45rem; padding-top: 0.45rem; border-top: 1px solid var(--hy-border); font-size: 0.9rem; line-height: 1.5; }
+.hy-chat__ok { display: flex; align-items: center; gap: 0.3rem; font-size: 0.86rem; color: var(--hy-good); }
+.hy-chat__ok .hy-icon { width: 16px; height: 16px; flex: none; }
+.hy-chat__note { margin-top: 0.2rem !important; color: var(--hy-text-muted); }
+.hy-chat__note.is-bad { color: var(--hy-text); }
+.hy-chat__fb .hy-ai__hanzi { font-size: 1.15rem; }
+.hy-chat__status:empty { display: none; }
+.hy-chat__hintbox { margin-top: 0.5rem; }
+.hy-chat__hints { margin-top: 0.4rem; }
+.hy-ai .hy-btn--icon { width: 44px; height: 44px; }
+.hy .hy-chat__take { margin-top: 0.4rem; min-height: 44px; }
+.hy .hy-chat__input { max-width: 760px; margin: 0.8rem 0 0; }
+.hy-chat__end { margin-top: 1rem; }
+.hy-chat__end.is-done { border-color: var(--hy-good); }
+.hy-chat__endtitle { font-family: var(--hy-serif); font-size: 1.6rem; font-weight: 700; color: var(--hy-accent); }
+.hy-chat__end.is-done .hy-chat__endtitle { color: var(--hy-good); }
+.hy-chat__endtext { margin-top: 0.4rem !important; line-height: 1.55; }
+.hy-chat__end .hy-footer-actions { justify-content: center; margin-top: 1rem; }
+.hy-chatpick { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: 0.6rem; }
+.hy .hy-chatpick__item { display: flex; align-items: center; gap: 0.6rem; min-height: 44px; color: var(--hy-text); text-decoration: none; }
+.hy a.hy-chatpick__item:hover { border-color: var(--hy-accent); }
+.hy-chatpick__icon { font-size: 1.5rem; line-height: 1; }
+
 .hy-result { text-align: center; padding: 1.5rem; }
 .hy-result__score { font-size: 1.15rem; }
 .hy-result__score strong { font-family: var(--hy-serif); font-size: 2.2rem; color: var(--hy-accent); display: block; }

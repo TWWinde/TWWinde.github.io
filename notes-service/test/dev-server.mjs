@@ -226,6 +226,7 @@ console.log("Open:", notesUrl);
 console.log(`Hanyu content: ${hanyuSource} (${s.scenarios} scenarios, ${s.phrases} phrases, ${s.patterns} patterns)`);
 console.log(`Hanyu audio:   ${hanyuAudio}`);
 console.log("Hanyu AI help: FAKED – canned answers from test/fake-deepseek.mjs (an answer with 哪里 is \"acceptable\", everything else \"wrong\"); DeepSeek is never called.");
+console.log("Hanyu AI chat: FAKED – scripted conversation (German -> \"answer in Chinese\", 是很/是好 -> correction, 谢谢 or the 3rd message -> done).");
 console.log("Guest link:  ", `${page}?invite=${guest.code}`);
 console.log("Revoked link:", `${page}?invite=${revoked.code}`);
 console.log("Owner link:  ", `${page}#nb_token=${ownerToken}`);
