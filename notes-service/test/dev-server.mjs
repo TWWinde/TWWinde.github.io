@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { installFakeGitHub, testEnv } from "./fake-github.mjs";
 import worker, { utf8ToB64 } from "../worker.js";
 import { buildContent, contentStats, DEFAULT_SRC } from "../hanyu-content.mjs";
+import { DEFAULT_OUT as AUDIO_PACK, parsePack } from "../hanyu-audio.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const site = path.resolve(here, "../..");
@@ -93,6 +94,19 @@ if (fs.existsSync(DEFAULT_SRC)) {
   }
 }
 gh.files.set(".hanyu/content.json", { content: utf8ToB64(JSON.stringify(hanyuContent)), sha: "4".repeat(40) });
+
+// Recorded pronunciation: the pack from the notes clone (npm run hanyu-audio), if it was built.
+let hanyuAudio = `none (${AUDIO_PACK} not found: the page falls back to speech synthesis)`;
+if (fs.existsSync(AUDIO_PACK)) {
+  try {
+    const bytes = fs.readFileSync(AUDIO_PACK);
+    const { header } = parsePack(bytes);
+    gh.setBinary(".hanyu/audio.pack", bytes, "5".repeat(40));
+    hanyuAudio = `${AUDIO_PACK} (${Object.keys(header.items).length} clips, ${bytes.length} bytes, version ${header.version})`;
+  } catch (err) {
+    hanyuAudio = `none (${AUDIO_PACK} is unreadable: ${err.message})`;
+  }
+}
 
 const env = { ...testEnv, ALLOWED_ORIGINS: "http://localhost:4000,http://127.0.0.1:4000" };
 
@@ -198,6 +212,7 @@ const s = contentStats(hanyuContent);
 const page = "http://localhost:4000/chinesisch/";
 console.log("Open:", notesUrl);
 console.log(`Hanyu content: ${hanyuSource} (${s.scenarios} scenarios, ${s.phrases} phrases, ${s.patterns} patterns)`);
+console.log(`Hanyu audio:   ${hanyuAudio}`);
 console.log("Guest link:  ", `${page}?invite=${guest.code}`);
 console.log("Revoked link:", `${page}?invite=${revoked.code}`);
 console.log("Owner link:  ", `${page}#nb_token=${ownerToken}`);

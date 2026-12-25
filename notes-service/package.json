@@ -6,6 +6,7 @@
     "test": "node --test test/*.test.mjs",
     "dev": "node test/dev-server.mjs",
     "hanyu-content": "node hanyu-content.mjs",
+    "hanyu-audio": "node hanyu-audio.mjs",
     "deploy": "npx wrangler@4 deploy"
   }
 }

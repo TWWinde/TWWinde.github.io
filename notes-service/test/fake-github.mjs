@@ -6,6 +6,12 @@ export function installFakeGitHub({ login = "TWWinde", repo = "TWWinde/notes", b
   let n = 0;
   const sha = () => (++n).toString(16).padStart(40, "0");
   const state = { files, login, calls: [] };
+  // Binary files (images, the hanyu audio pack): stored base64-encoded like every other file and
+  // served as raw bytes when the request accepts the raw media type.
+  state.setBinary = (path, bytes, fileSha = sha()) => {
+    files.set(path, { content: Buffer.from(bytes).toString("base64"), sha: fileSha });
+    return fileSha;
+  };
 
   const reply = (status, body) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -85,4 +91,5 @@ export const testEnv = {
   SHARE_CACHE_SECONDS: "0", // tests want to see every change at once; the cache has its own test
   HANYU_CACHE_SECONDS: "0",
   HANYU_CONTENT_CACHE_SECONDS: "0",
+  HANYU_AUDIO_CACHE_SECONDS: "0",
 };

@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { installFakeGitHub, testEnv as env } from "./fake-github.mjs";
-import worker, { checkPath, checkFolder, checkImagePath, cleanInviteName, noteImagePaths, resolveRelativeImage, utf8ToB64, b64ToUtf8 } from "../worker.js";
+import worker, { audioPackVersion, checkPath, checkFolder, checkImagePath, cleanInviteName, noteImagePaths, resolveRelativeImage, utf8ToB64, b64ToUtf8 } from "../worker.js";
+import { buildPack, parsePack } from "../hanyu-audio.mjs";
 
 const gh = installFakeGitHub();
 const W = "https://nb.example.workers.dev";
@@ -711,4 +712,108 @@ test("hanyu: registry and content are cached; revoking clears the registry cache
   assert.equal((await hy("/hanyu/content", invite.code, {}, cached)).status, 403, "revocation is immediate in this isolate");
   await dropInvite(invite.id);
   setContent(HANYU_SAMPLE);
+});
+
+/* -------------------------------------------------------------- hanyu audio pack */
+
+const AUDIO_FILE = ".hanyu/audio.pack";
+// Not real AAC: the Worker never looks inside the clips. Includes bytes that are not valid UTF-8.
+const AUDIO_CLIPS = new Map([
+  ["你好", Buffer.from([0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70, 0xff, 0xfe, 0x80])],
+  ["谢谢！", Buffer.from([0x01, 0x02, 0x03, 0xc3, 0x28])],
+]);
+const AUDIO_PACK = buildPack(AUDIO_CLIPS, { voice: "Tingting" });
+const AUDIO_VERSION = parsePack(AUDIO_PACK).header.version;
+const audio = (cred, query = "", init = {}, e = env) => hy("/hanyu/audio" + query, cred, init, e);
+
+test("hanyu audio: pack format round trip and header check", () => {
+  const again = buildPack(new Map([...AUDIO_CLIPS].reverse()), { voice: "Tingting" });
+  assert.ok(again.equals(AUDIO_PACK), "deterministic: insertion order does not matter");
+  const p = parsePack(AUDIO_PACK);
+  assert.match(AUDIO_VERSION, /^[0-9a-f]{16}$/);
+  assert.deepEqual(Object.keys(p.header.items), ["你好", "谢谢！"]);
+  assert.equal(p.header.mime, "audio/mp4");
+  for (const [t, bytes] of AUDIO_CLIPS) assert.ok(p.clip(t).equals(bytes), t);
+  assert.equal(p.clip("nope"), null);
+  assert.equal(audioPackVersion(new Uint8Array(AUDIO_PACK)), AUDIO_VERSION);
+  assert.notEqual(buildPack(new Map([["你好", Buffer.from([1])]])).subarray(4).toString(), AUDIO_PACK.subarray(4).toString());
+  for (const bad of [new Uint8Array(0), new Uint8Array([0, 0, 0, 9, 1]), new Uint8Array([0, 0, 0, 2, 0x7b, 0x7d]), Buffer.from([0, 0, 0, 4, 0x6e, 0x75, 0x6c, 0x6c]) /* "null" */]) {
+    assert.equal(audioPackVersion(bad), null);
+  }
+});
+
+test("hanyu audio: same access rules as the content", async () => {
+  gh.setBinary(AUDIO_FILE, AUDIO_PACK);
+  let res = await audio(null);
+  assert.equal(res.status, 401);
+  assertHanyuHeaders(res);
+  assert.equal((await audio("not-a-credential")).status, 401);
+  assert.equal((await audio(signInvite("Q".repeat(11)).slice(0, -1) + "A")).status, 401);
+  const { invite } = await (await newInvite("Audio-Gast")).json();
+  assert.equal((await audio(invite.code)).status, 200);
+  await dropInvite(invite.id);
+  res = await audio(invite.code);
+  assert.equal(res.status, 403);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { error: "revoked" });
+  await dropInvite(invite.id);
+  assert.equal((await audio(invite.code)).status, 403, "deleted invite");
+  assert.equal((await audio(token)).status, 200, "owner session");
+});
+
+test("hanyu audio: binary pack with its version; ?have= short-circuits", async () => {
+  gh.setBinary(AUDIO_FILE, AUDIO_PACK);
+  let res = await audio(guest.code);
+  assert.equal(res.status, 200);
+  assertHanyuHeaders(res);
+  assert.equal(res.headers.get("Content-Type"), "application/octet-stream");
+  assert.equal(res.headers.get("X-Hanyu-Audio-Version"), AUDIO_VERSION);
+  assert.match(res.headers.get("Access-Control-Expose-Headers"), /X-Hanyu-Audio-Version/);
+  const body = Buffer.from(await res.arrayBuffer());
+  assert.ok(body.equals(AUDIO_PACK), "bytes unchanged");
+
+  res = await audio(guest.code, "?have=" + AUDIO_VERSION);
+  assert.equal(res.status, 200);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { unchanged: true, version: AUDIO_VERSION });
+
+  res = await audio(guest.code, "?have=0123456789abcdef");
+  assert.equal(res.headers.get("Content-Type"), "application/octet-stream", "other version -> full pack");
+  assert.equal((await res.arrayBuffer()).byteLength, AUDIO_PACK.length);
+  assert.equal((await audio(token, "", { method: "POST" })).status, 405);
+});
+
+test("hanyu audio: missing pack 404, malformed pack 503", async () => {
+  gh.files.delete(AUDIO_FILE);
+  let res = await audio(guest.code);
+  assert.equal(res.status, 404);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { error: "audio not found" });
+  gh.setBinary(AUDIO_FILE, Buffer.from("this is not a pack"));
+  res = await audio(guest.code);
+  assert.equal(res.status, 503);
+  assertHanyuHeaders(res);
+  assert.deepEqual(await res.json(), { error: "audio unavailable" });
+  gh.setBinary(AUDIO_FILE, AUDIO_PACK);
+});
+
+test("hanyu audio: a foreign origin is refused before any GitHub request", async () => {
+  gh.setBinary(AUDIO_FILE, AUDIO_PACK);
+  const before = gh.calls.length;
+  const res = await audio(guest.code, "", { headers: { Origin: "https://evil.example" } });
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), { error: "origin not allowed" });
+  assertHanyuHeaders(res, false);
+  assert.equal(gh.calls.length, before);
+});
+
+test("hanyu audio: the pack is cached per isolate", async () => {
+  const cached = { ...env, HANYU_AUDIO_CACHE_SECONDS: "600" };
+  gh.setBinary(AUDIO_FILE, AUDIO_PACK);
+  assert.equal((await audio(token, "", {}, cached)).headers.get("X-Hanyu-Audio-Version"), AUDIO_VERSION);
+  const other = buildPack(new Map([["好", Buffer.from([7, 7])]]));
+  gh.setBinary(AUDIO_FILE, other);
+  assert.equal((await audio(token, "", {}, cached)).headers.get("X-Hanyu-Audio-Version"), AUDIO_VERSION, "cached");
+  assert.equal((await audio(token)).headers.get("X-Hanyu-Audio-Version"), parsePack(other).header.version, "TTL 0 bypasses");
+  gh.files.delete(AUDIO_FILE);
 });

@@ -1,8 +1,9 @@
 /* Chinesisch für den Alltag – invite gate.
    Checks the personal invite (or the owner's notebook session) against the notes Worker,
    fetches the learning content, sets window.HANYU_DATA and only then injects app.js.
-   Owners additionally get an invite admin panel. Vanilla ES5, no dependencies.
-   Pure helpers are exported for node tests. */
+   Owners additionally get an invite admin panel. Afterwards it loads the recorded pronunciation
+   (/hanyu/audio, cached in IndexedDB) for app.js: window.HANYU_GATE.audio().
+   Vanilla ES5, no dependencies. Pure helpers are exported for node tests. */
 (function (global) {
   "use strict";
 
@@ -84,6 +85,44 @@
     return "/hanyu/content" + (have ? "?have=" + encodeURIComponent(have) : "");
   }
 
+  function audioPath(have) {
+    return "/hanyu/audio" + (have ? "?have=" + encodeURIComponent(have) : "");
+  }
+
+  /* UTF-8 bytes -> string (TextDecoder where available). */
+  function utf8(bytes) {
+    if (typeof TextDecoder === "function") {
+      try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch (e) { return null; }
+    }
+    var bin = "";
+    for (var i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, Array.prototype.slice.call(bytes, i, i + 0x8000));
+    try { return decodeURIComponent(escape(bin)); } catch (e2) { return null; }
+  }
+
+  /* Audio pack (see notes-service/hanyu-audio.mjs): [u32 BE header length][JSON header][clips].
+     ArrayBuffer -> { version, mime, voice, items, dataStart } or null when anything is off. */
+  function parsePack(buf) {
+    if (!buf || typeof buf.byteLength !== "number" || buf.byteLength < 4) return null;
+    var hlen;
+    try { hlen = new DataView(buf).getUint32(0, false); } catch (e) { return null; }
+    if (hlen < 2 || hlen > buf.byteLength - 4) return null;
+    var text = utf8(new Uint8Array(buf, 4, hlen)), head;
+    if (text === null) return null;
+    try { head = JSON.parse(text); } catch (e2) { return null; }
+    if (!head || head.format !== 1 || typeof head.version !== "string" || !head.version ||
+        !head.items || typeof head.items !== "object" || Array.isArray(head.items)) return null;
+    var dataStart = 4 + hlen, dataLen = buf.byteLength - dataStart, items = {}, ok = true;
+    Object.keys(head.items).forEach(function (k) {
+      var r = head.items[k];
+      if (!Array.isArray(r) || r.length !== 2 || typeof r[0] !== "number" || typeof r[1] !== "number" ||
+          r[0] < 0 || r[1] <= 0 || Math.floor(r[0]) !== r[0] || Math.floor(r[1]) !== r[1] || r[0] + r[1] > dataLen) { ok = false; return; }
+      items[k] = r;
+    });
+    if (!ok) return null;
+    return { version: head.version, mime: typeof head.mime === "string" && head.mime ? head.mime : "audio/mp4",
+      voice: typeof head.voice === "string" ? head.voice : "", items: items, dataStart: dataStart };
+  }
+
   function invitePath(id) {
     return "/hanyu/invites" + (id == null ? "" : "/" + encodeURIComponent(id));
   }
@@ -123,7 +162,7 @@
 
   var pure = {
     extractCode: extractCode, isCode: isCode, cleanUrl: cleanUrl, apiBase: apiBase,
-    contentPath: contentPath, invitePath: invitePath, inviteLink: inviteLink, loginUrl: loginUrl,
+    contentPath: contentPath, audioPath: audioPath, parsePack: parsePack, invitePath: invitePath, inviteLink: inviteLink, loginUrl: loginUrl,
     cleanName: cleanName, classify: classify, validCache: validCache, formatDate: formatDate
   };
   if (typeof module !== "undefined" && module.exports) module.exports = pure;
@@ -142,6 +181,8 @@
   var APP_SRC = ROOT.getAttribute("data-app") || "";
   var K_INVITE = "hanyu.invite", K_CONTENT = "hanyu.content", K_TOKEN = "nb_token";
   var TIMEOUT_MS = 20000;
+  var AUDIO_DB = "hanyu-audio", AUDIO_STORE = "pack", AUDIO_KEY = "current";
+  var AUDIO_TIMEOUT_MS = 120000, AUDIO_DELAY_MS = 1200;
   var loc = global.location;
   var PAGE_URL = loc.origin + loc.pathname;
 
@@ -158,7 +199,8 @@
     var ok = lsSet(K_CONTENT, JSON.stringify({ version: version, content: content, viewer: viewer || null }));
     if (!ok) lsDel(K_CONTENT); /* do not leave a stale copy behind */
   }
-  function forgetInvite() { lsDel(K_INVITE); lsDel(K_CONTENT); }
+  /* done (optional) runs once the audio cache is gone; synchronously when there is no IndexedDB. */
+  function forgetInvite(done) { lsDel(K_INVITE); lsDel(K_CONTENT); forgetAudio(done); }
 
   /* ---------- network ---------- */
   /* Resolves to { status, data }; status 0 = no connection / timeout. Never rejects. */
@@ -333,7 +375,7 @@
         btn.disabled = false;
         if (r.kind === "ok") {
           lsSet(K_INVITE, code);
-          startApp(r.content, r.viewer, false);
+          startApp(r.content, r.viewer, false, code);
           return;
         }
         if (r.kind === "unauthorized" || r.kind === "revoked") forgetInvite();
@@ -402,9 +444,10 @@
   }
 
   var started = false;
-  function startApp(content, viewer, offline) {
+  function startApp(content, viewer, offline, cred) {
     if (started) return;
     started = true;
+    appCred = cred || null;
     global.HANYU_DATA = {
       scenarios: Array.isArray(content.scenarios) ? content.scenarios : [],
       patterns: Array.isArray(content.patterns) ? content.patterns : [],
@@ -422,6 +465,8 @@
     s.async = false;
     s.addEventListener("load", function () {
       if (offline) showOfflineNote();
+      /* recorded pronunciation: in the background, once the app is on screen */
+      setTimeout(function () { loadAudio(); }, AUDIO_DELAY_MS);
     });
     s.addEventListener("error", function () {
       clear(ROOT);
@@ -454,11 +499,11 @@
     function attempt(i) {
       var c = cands[i];
       return fetchContent(c.cred, cache).then(function (r) {
-        if (r.kind === "ok") { startApp(r.content, r.viewer, false); return "app"; }
+        if (r.kind === "ok") { startApp(r.content, r.viewer, false, c.cred); return "app"; }
         if (r.kind === "unreachable") {
           if (cache) {
             var v = cache.viewer && typeof cache.viewer === "object" ? cache.viewer : { role: c.role, name: "" };
-            startApp(cache.content, { role: c.role, name: v.role === c.role ? v.name : "", offline: true }, true);
+            startApp(cache.content, { role: c.role, name: v.role === c.role ? v.name : "", offline: true }, true, c.cred);
             return "offline";
           }
           var b = showRetry();
@@ -477,6 +522,131 @@
       });
     }
     return attempt(0);
+  }
+
+  /* =====================================================================
+     Recorded pronunciation (audio pack)
+     ===================================================================== */
+
+  var appCred = null, audioPromise = null;
+
+  function idbFactory() { try { return global.indexedDB || null; } catch (e) { return null; } }
+  /* One short-lived connection per operation (so deleteDatabase is never blocked by us). Never rejects. */
+  function idbRun(mode, work) {
+    return new Promise(function (resolve) {
+      var I = idbFactory(), req;
+      if (!I) { resolve(null); return; }
+      try { req = I.open(AUDIO_DB, 1); } catch (e) { resolve(null); return; }
+      req.onupgradeneeded = function () { try { req.result.createObjectStore(AUDIO_STORE); } catch (e) { /* exists */ } };
+      req.onerror = req.onblocked = function () { resolve(null); };
+      req.onsuccess = function () {
+        var db = req.result, result = null;
+        try {
+          var tx = db.transaction(AUDIO_STORE, mode);
+          var r = work(tx.objectStore(AUDIO_STORE));
+          if (r) r.onsuccess = function () { result = r.result; };
+          tx.oncomplete = function () { try { db.close(); } catch (e) { /* ignore */ } resolve(result); };
+          tx.onerror = tx.onabort = function () { try { db.close(); } catch (e) { /* ignore */ } resolve(null); };
+        } catch (e) { try { db.close(); } catch (e2) { /* ignore */ } resolve(null); }
+      };
+    });
+  }
+  function audioCacheGet() {
+    return idbRun("readonly", function (st) { return st.get(AUDIO_KEY); }).then(function (rec) {
+      return rec && typeof rec.version === "string" && rec.data && typeof rec.data.byteLength === "number" ? rec : null;
+    });
+  }
+  /* One record only: a new version replaces the old one. */
+  function audioCachePut(version, data) {
+    return idbRun("readwrite", function (st) { return st.put({ version: version, data: data }, AUDIO_KEY); });
+  }
+  function forgetAudio(done) {
+    audioPromise = null;
+    var I = idbFactory(), called = false;
+    function finish() { if (called) return; called = true; if (done) done(); }
+    if (!I) { finish(); return; }
+    try {
+      var req = I.deleteDatabase(AUDIO_DB);
+      req.onsuccess = req.onerror = req.onblocked = finish;
+    } catch (e) { finish(); return; }
+    setTimeout(finish, 1500);
+  }
+
+  /* -> { status, buf, version } | { status, json }; status 0 = no connection. Never rejects. */
+  function fetchAudio(cred, have) {
+    return new Promise(function (resolve) {
+      var done = false, timer = null, ctrl = null;
+      function finish(r) { if (done) return; done = true; if (timer) clearTimeout(timer); resolve(r); }
+      var opts = { method: "GET", headers: { Authorization: "Bearer " + cred }, cache: "no-store" };
+      try { if (typeof global.AbortController === "function") { ctrl = new global.AbortController(); opts.signal = ctrl.signal; } } catch (e) { ctrl = null; }
+      timer = setTimeout(function () { if (ctrl) { try { ctrl.abort(); } catch (e) { /* ignore */ } } finish({ status: 0 }); }, AUDIO_TIMEOUT_MS);
+      var p;
+      try { p = global.fetch(API + audioPath(have), opts); } catch (e) { finish({ status: 0 }); return; }
+      p.then(function (res) {
+        if (res.status !== 200) { finish({ status: res.status }); return; }
+        var type = (res.headers && res.headers.get && res.headers.get("Content-Type")) || "";
+        if (/json/i.test(type)) {
+          res.json().then(function (d) { finish({ status: 200, json: d }); }, function () { finish({ status: 0 }); });
+          return;
+        }
+        res.arrayBuffer().then(function (buf) {
+          finish({ status: 200, buf: buf, version: (res.headers && res.headers.get && res.headers.get("X-Hanyu-Audio-Version")) || "" });
+        }, function () { finish({ status: 0 }); });
+      }, function () { finish({ status: 0 }); });
+    });
+  }
+
+  /* ArrayBuffer -> what app.js uses: { version, count, voice, has(text), blob(text) } or null. */
+  function makePack(buf) {
+    var info = parsePack(buf);
+    if (!info) return null;
+    var blobs = {};
+    function has(t) { return typeof t === "string" && Object.prototype.hasOwnProperty.call(info.items, t); }
+    return {
+      version: info.version, count: Object.keys(info.items).length, voice: info.voice, has: has,
+      blob: function (t) {
+        if (!has(t)) return null;
+        if (!blobs[t]) {
+          var r = info.items[t];
+          try { blobs[t] = new global.Blob([new Uint8Array(buf, info.dataStart + r[0], r[1])], { type: info.mime }); } catch (e) { return null; }
+        }
+        return blobs[t];
+      }
+    };
+  }
+
+  /* Promise of the pack or null (no pack, no access, no support). Never rejects; every failure is a
+     silent fallback to speech synthesis in app.js. Offline: the cached pack. */
+  function loadAudio() {
+    if (audioPromise) return audioPromise;
+    if (!started || !appCred || !API || typeof global.fetch !== "function" || typeof global.Blob !== "function" ||
+        typeof DataView !== "function") return Promise.resolve(null);
+    var cred = appCred;
+    audioPromise = audioCacheGet().then(function (rec) {
+      var cached = rec ? makePack(rec.data) : null;
+      if (cached && cached.version !== rec.version) cached = null;
+      function attempt(have) {
+        return fetchAudio(cred, have).then(function (r) {
+          if (r.buf) {
+            var pk = makePack(r.buf);
+            if (!pk) return cached;
+            audioCachePut(pk.version, r.buf);
+            return pk;
+          }
+          if (r.json && r.json.unchanged === true) {
+            if (cached && r.json.version === cached.version) return cached;
+            return have ? attempt("") : null;
+          }
+          if (r.status === 401 || r.status === 403 || r.status === 404) {
+            forgetAudio(null);   /* no access any more, or the pack was removed */
+            return null;
+          }
+          return cached;         /* offline, timeout, server error: keep using what we have */
+        });
+      }
+      return attempt(cached ? cached.version : "");
+    }).then(function (pk) { return pk || null; }, function () { return null; });
+    return audioPromise;
   }
 
   /* =====================================================================
@@ -501,8 +671,9 @@
         var out = h("button", { type: "button", class: "hy-btn hy-btn--small", text: "Abmelden" });
         out.addEventListener("click", function () {
           inlineConfirm(actions, "Abmelden? Ihr Lernfortschritt bleibt auf diesem Gerät gespeichert.", "Ja, abmelden", function () {
-            forgetInvite();
-            try { loc.reload(); } catch (e) { /* ignore */ }
+            forgetInvite(function () {
+              try { loc.reload(); } catch (e) { /* ignore */ }
+            });
           }, function () { idle(); focusEl(actions.querySelector("button")); });
         });
         actions.appendChild(out);
@@ -705,5 +876,5 @@
   /* ---------- go ---------- */
   takeUrlCredentials();
   var ready = run(false);
-  global.HANYU_GATE = { ready: ready };
+  global.HANYU_GATE = { ready: ready, audio: loadAudio };
 })(typeof window !== "undefined" ? window : this);

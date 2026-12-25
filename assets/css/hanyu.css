@@ -112,6 +112,14 @@ html[data-theme="dark"] .hy {
 }
 .hy .hy-seg__btn[aria-pressed="true"] { background: var(--hy-accent-soft); color: var(--hy-accent); }
 .hy-reset { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.4rem; margin-bottom: 0.75rem; min-height: 1.5rem; }
+/* "Ton testen" in the settings: the status line wraps onto its own row, readable on a 320 px phone */
+.hy-soundtest { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; max-width: 100%; }
+.hy-soundtest:has(.hy-soundtest__status:not([hidden])) { flex-basis: 100%; }
+.hy .hy-soundtest__btn { min-height: 44px; }
+.hy-soundtest__status { flex-basis: 100%; margin: 0; font-size: 0.85rem; line-height: 1.4; overflow-wrap: anywhere; }
+.hy-soundtest__status[hidden] { display: none; }
+.hy-soundtest__line { display: block; font-weight: 600; }
+.hy-soundtest__diag { display: block; color: var(--hy-text-muted); font-size: 0.78rem; }
 .hy-reset__q { font-size: 0.85rem; color: var(--hy-text-muted); }
 
 /* buttons */

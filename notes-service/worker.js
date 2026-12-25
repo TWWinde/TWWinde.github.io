@@ -18,13 +18,15 @@
  * - Chinese-learning page (/hanyu/*): its content (.hanyu/content.json in the notes repo)
  *   is served to the owner or to guests with a personal invite code (HMAC-signed with
  *   SESSION_SECRET, revocable through .hanyu/invites.json). See the hanyu section below.
+ *   The recorded pronunciation (.hanyu/audio.pack, built by hanyu-audio.mjs) goes to the same viewers.
  *
  * Secrets (wrangler secret put ...):
  *   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_TOKEN, SESSION_SECRET
  * Vars (wrangler.toml [vars]):
  *   ALLOWED_LOGIN, NOTES_REPO, NOTES_BRANCH, FRONTEND_URL, ALLOWED_ORIGINS,
  *   SESSION_DAYS, SESSION_VERSION
- *   optional: SHARE_CACHE_SECONDS, HANYU_CACHE_SECONDS, HANYU_CONTENT_CACHE_SECONDS
+ *   optional: SHARE_CACHE_SECONDS, HANYU_CACHE_SECONDS, HANYU_CONTENT_CACHE_SECONDS,
+ *   HANYU_AUDIO_CACHE_SECONDS
  */
 
 const GH_API = "https://api.github.com";
@@ -45,11 +47,15 @@ const SHARE_ID_RE = /^[A-Za-z0-9_-]{22}$/; // 16 random bytes, base64url
 const SHARE_CACHE_SECONDS = 20;
 const HANYU_INVITES_FILE = ".hanyu/invites.json";
 const HANYU_CONTENT_FILE = ".hanyu/content.json";
+const HANYU_AUDIO_FILE = ".hanyu/audio.pack";
+const HANYU_AUDIO_VERSION_HEADER = "X-Hanyu-Audio-Version";
+const AUDIO_VERSION_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const INVITE_ID_RE = /^[A-Za-z0-9_-]{11}$/; // 8 random bytes, base64url
 const INVITE_CODE_RE = /^([A-Za-z0-9_-]{11})\.([A-Za-z0-9_-]{22})$/; // id . first 16 bytes of the HMAC
 const MAX_INVITES = 200;
 const HANYU_CACHE_SECONDS = 20;
 const HANYU_CONTENT_CACHE_SECONDS = 120;
+const HANYU_AUDIO_CACHE_SECONDS = 600;
 const HANYU_HEADERS = { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" };
 
 export default {
@@ -549,7 +555,7 @@ async function publicApi(url, env) {
 // id + "." + HMAC(SESSION_SECRET, "hanyu-invite:v1:" + id), so it is never stored: the registry
 // (HANYU_INVITES_FILE) only says which ids exist and which are revoked.
 // Per-isolate cache, like shareCache: a revoked invite keeps working for up to HANYU_CACHE_SECONDS.
-const hanyuCache = { registry: null, content: null };
+const hanyuCache = { registry: null, content: null, audio: null };
 
 function hanyuTtlMs(value, fallback) {
   const n = Number(value ?? fallback);
@@ -564,6 +570,22 @@ async function hanyuApi(request, url, env) {
     const { version, content } = await hanyuContent(env);
     if (url.searchParams.get("have") === version) return json({ viewer, version, unchanged: true });
     return json({ viewer, version, content });
+  }
+  if (url.pathname === "/hanyu/audio") {
+    if (method !== "GET") throw new HttpError(405, "method not allowed");
+    await hanyuViewer(request, env);
+    const { version, bytes } = await hanyuAudio(env);
+    if (url.searchParams.get("have") === version) return json({ unchanged: true, version });
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(bytes.byteLength),
+        "X-Content-Type-Options": "nosniff",
+        [HANYU_AUDIO_VERSION_HEADER]: version,
+        "Access-Control-Expose-Headers": HANYU_AUDIO_VERSION_HEADER,
+      },
+    });
   }
   if (url.pathname === "/hanyu/invites") {
     if (method !== "GET" && method !== "POST") throw new HttpError(405, "method not allowed");
@@ -761,6 +783,45 @@ async function hanyuContent(env) {
   const value = { version: file.sha, content };
   hanyuCache.content = ttl ? { until: now + ttl, value } : null;
   return value;
+}
+
+/* { version, bytes } of the audio pack. The version is the one the build wrote into the pack header
+   (no hashing of megabytes here). Missing file -> 404 (the page then uses speech synthesis);
+   a file that is not a format-1 pack -> 503. */
+async function hanyuAudio(env) {
+  const now = Date.now();
+  const ttl = hanyuTtlMs(env.HANYU_AUDIO_CACHE_SECONDS, HANYU_AUDIO_CACHE_SECONDS);
+  const hit = hanyuCache.audio;
+  if (ttl && hit && hit.until > now) return hit.value;
+  const res = await gh(env, `/repos/${env.NOTES_REPO}/contents/${encodePath(HANYU_AUDIO_FILE)}?ref=${encodeURIComponent(branch(env))}`, {
+    accept: "application/vnd.github.raw+json",
+  });
+  if (res.status === 404) throw new HttpError(404, "audio not found");
+  await ensureOk(res);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const version = audioPackVersion(bytes);
+  if (!version) {
+    console.error("hanyu audio pack is malformed");
+    throw new HttpError(503, "audio unavailable");
+  }
+  const value = { version, bytes };
+  hanyuCache.audio = ttl ? { until: now + ttl, value } : null;
+  return value;
+}
+
+/* Header check of a pack: [u32 BE header length][JSON header][clips]. Returns the version or null. */
+export function audioPackVersion(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null;
+  const hlen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
+  if (hlen < 2 || hlen > bytes.length - 4) return null;
+  let header;
+  try {
+    header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(4, 4 + hlen)));
+  } catch {
+    return null;
+  }
+  if (!header || header.format !== 1 || !header.items || typeof header.items !== "object") return null;
+  return typeof header.version === "string" && AUDIO_VERSION_RE.test(header.version) ? header.version : null;
 }
 
 /* Relative image reference -> repo path. null = not a repo image (external, data:, …); "" = refused.

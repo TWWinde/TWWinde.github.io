@@ -214,7 +214,8 @@
   /* Comparison key of a written answer: compatibility forms folded (full-width letters/digits -> ASCII),
      Latin lowercased, whitespace and every punctuation mark (Chinese, Western, full-width) dropped. */
   function answerKey(s) {
-    return nfkc(s).toLowerCase().replace(KEY_DROP, "");
+    /* 〇 and 零 are the same zero (years: 二〇二六年 / 二零二六年) */
+    return nfkc(s).toLowerCase().replace(KEY_DROP, "").replace(/\u3007/g, "\u96f6");
   }
   /* Same, but remembers for every key character which original character it came from. */
   function keyChars(s) {
@@ -433,13 +434,131 @@
     return checkPinyin(input, phrase.py || "", phrase.zh || "");
   }
 
+  /* ---------- content normalisation (shared by the page and the audio pack build) ---------- */
+
+  function str(v) { return typeof v === "string" ? v : (typeof v === "number" ? String(v) : ""); }
+  function cleanItem(o) {
+    return o && typeof o === "object" && typeof o.zh === "string" && o.zh
+      ? { zh: o.zh, py: str(o.py), de: str(o.de) } : null;
+  }
+  function splitTpl(t) {
+    var i = t.indexOf("{x}");
+    return i < 0 ? [t, ""] : [t.slice(0, i), t.slice(i + 3)];
+  }
+  function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
+  /* Satzbaukasten: pattern + filler -> the finished sentence. */
+  function compose(pt, f) {
+    var z = splitTpl(pt.zh), p = splitTpl(pt.py), d = splitTpl(pt.de);
+    return {
+      zh: z[0] + f.zh + z[1],
+      py: p[0] + (p[0].trim() === "" ? cap(f.py) : f.py) + p[1],
+      de: d[0] + (d[0].trim() === "" ? cap(f.de) : f.de) + d[1],
+      parts: { zh: z, py: p, de: d, fpy: p[0].trim() === "" ? cap(f.py) : f.py, fde: d[0].trim() === "" ? cap(f.de) : f.de }
+    };
+  }
+
+  /* window.HANYU_DATA -> what the page shows (defensive: broken entries are skipped). */
+  function normalizeData(raw) {
+    raw = raw && typeof raw === "object" ? raw : {};
+    var scenarios = [], phrases = [], byId = {}, scenById = {};
+    (Array.isArray(raw.scenarios) ? raw.scenarios : []).forEach(function (s) {
+      if (!s || typeof s !== "object" || typeof s.id !== "string" || scenById[s.id]) return;
+      var sc = {
+        id: s.id, icon: str(s.icon), title: str(s.title) || s.id, zh: str(s.zh), py: str(s.py), intro: str(s.intro),
+        phrases: [], dialog: null,
+        tips: Array.isArray(s.tips) ? s.tips.filter(function (t) { return typeof t === "string" && t; }) : []
+      };
+      (Array.isArray(s.phrases) ? s.phrases : []).forEach(function (p, pi) {
+        var c = cleanItem(p);
+        if (!c) return;
+        c.id = typeof p.id === "string" && p.id && !byId[p.id] ? p.id : s.id + "-x" + pi;
+        c.lit = str(p.lit); c.note = str(p.note); c.scenario = sc;
+        c.words = (Array.isArray(p.words) ? p.words : []).map(cleanItem).filter(Boolean);
+        sc.phrases.push(c); phrases.push(c); byId[c.id] = c;
+      });
+      if (s.dialog && Array.isArray(s.dialog.lines)) {
+        var lines = s.dialog.lines.map(function (l) {
+          var c = cleanItem(l);
+          if (c) c.who = str(l.who) || "A";
+          return c;
+        }).filter(Boolean);
+        if (lines.length) sc.dialog = { title: str(s.dialog.title), lines: lines };
+      }
+      scenarios.push(sc); scenById[sc.id] = sc;
+    });
+    var patterns = (Array.isArray(raw.patterns) ? raw.patterns : []).filter(function (p) {
+      return p && typeof p.zh === "string" && p.zh.indexOf("{x}") >= 0 && Array.isArray(p.fillers);
+    }).map(function (p, i) {
+      return {
+        id: str(p.id) || "muster-" + i, title: str(p.title), zh: p.zh, py: str(p.py), de: str(p.de), explain: str(p.explain),
+        fillers: p.fillers.map(cleanItem).filter(Boolean)
+      };
+    }).filter(function (p) { return p.fillers.length; });
+    var pron = raw.pronunciation && typeof raw.pronunciation === "object" ? raw.pronunciation : null;
+    return { scenarios: scenarios, phrases: phrases, byId: byId, scenById: scenById, patterns: patterns, pron: pron };
+  }
+  /* Pronunciation section, filtered exactly as viewPronunciation() renders it. */
+  function pronParts(P) {
+    if (!P || typeof P !== "object") return { tones: [], pairs: [], groups: [], rules: [] };
+    return {
+      tones: (Array.isArray(P.tones) ? P.tones : []).filter(function (t) { return t && typeof t === "object"; }),
+      pairs: (Array.isArray(P.pairs) ? P.pairs : []).filter(function (p) { return p && cleanItem(p.a) && cleanItem(p.b); }),
+      groups: (Array.isArray(P.sounds) ? P.sounds : []).filter(function (g) { return g && Array.isArray(g.items); }),
+      rules: (Array.isArray(P.rules) ? P.rules : []).filter(function (r) { return r && typeof r === "object"; })
+    };
+  }
+
+  /* Recorded audio: every text the page can pass to Speech.speak / Speech.sequence (exact strings).
+     The number machine covers 0–9999; only 0–NUMBER_CLIPS are recorded, the rest uses speech synthesis. */
+  var TEST_TEXT = "你好";
+  var NUMBER_CLIPS = 100;
+  function speechTexts(raw) {
+    var d = normalizeData(raw), out = [], seen = {};
+    function add(t) {
+      if (typeof t !== "string" || !t || Object.prototype.hasOwnProperty.call(seen, t)) return;
+      seen[t] = 1; out.push(t);
+    }
+    function addList(list) { (Array.isArray(list) ? list : []).forEach(function (x) { var c = cleanItem(x); if (c) add(c.zh); }); }
+    add(TEST_TEXT);                                                        /* settings: "Ton testen" */
+    d.scenarios.forEach(function (sc) {
+      sc.phrases.forEach(function (p) {
+        add(p.zh);                                                         /* phrase cards, quizzes, search */
+        p.words.forEach(function (w) { add(w.zh); });                      /* word-by-word tiles */
+      });
+      if (sc.dialog) sc.dialog.lines.forEach(function (l) { add(l.zh); }); /* dialog bubbles + "Ganzen Dialog" */
+      if (sc.id === "zahlen") for (var n = 0; n <= NUMBER_CLIPS; n++) add(numberToChinese(n).zh);
+    });
+    d.patterns.forEach(function (pt) { pt.fillers.forEach(function (f) { add(compose(pt, f).zh); }); });
+    var pp = pronParts(d.pron);
+    pp.tones.forEach(function (t) { var ex = cleanItem(t.example); if (ex) add(ex.zh); });   /* tone cards, "Alle Töne", tone quiz */
+    pp.pairs.forEach(function (p) { add(cleanItem(p.a).zh); add(cleanItem(p.b).zh); });
+    pp.groups.forEach(function (g) { g.items.forEach(function (it) { if (it && typeof it === "object") addList(it.examples); }); });
+    pp.rules.forEach(function (r) { addList(r.examples); });
+    return out;
+  }
+
+  /* Tone demonstrations are read clearly longer and slower than sentences ("careful" variant):
+     the tone cards and "Alle Töne nacheinander", the tone pairs and the tone exercise. */
+  var CAREFUL_PREFIX = "tone:";
+  function toneTexts(raw) {
+    var pp = pronParts(normalizeData(raw).pron), out = [], seen = {};
+    function add(c) { if (c && !Object.prototype.hasOwnProperty.call(seen, c.zh)) { seen[c.zh] = 1; out.push(c.zh); } }
+    pp.tones.forEach(function (t) { add(cleanItem(t.example)); });
+    pp.pairs.forEach(function (p) { add(cleanItem(p.a)); add(cleanItem(p.b)); });
+    return out;      /* the tone exercise draws its items from these two lists (toneItems) */
+  }
+  /* Key of a clip in the audio pack: the exact text, or CAREFUL_PREFIX + text for the careful variant. */
+  function clipKey(text, careful) { return careful ? CAREFUL_PREFIX + text : text; }
+
   var pure = {
     stripTones: stripTones, toneOf: toneOf, placeTone: placeTone, toneVariants: toneVariants,
     segmentWord: segmentWord, pinyinTokens: pinyinTokens, syllableCount: syllableCount,
     normalize: normalize, numberToChinese: numberToChinese, INTERVALS: INTERVALS,
     dayNumber: dayNumber, leitnerNext: leitnerNext, isDue: isDue, stripPunct: stripPunct,
     hasCJK: hasCJK, answerKey: answerKey, diffSeq: diffSeq, pinyinScan: pinyinScan, pinyinUnits: pinyinUnits,
-    checkHanzi: checkHanzi, checkPinyin: checkPinyin, checkAnswer: checkAnswer
+    checkHanzi: checkHanzi, checkPinyin: checkPinyin, checkAnswer: checkAnswer,
+    cleanItem: cleanItem, compose: compose, normalizeData: normalizeData, speechTexts: speechTexts,
+    TEST_TEXT: TEST_TEXT, NUMBER_CLIPS: NUMBER_CLIPS, toneTexts: toneTexts, clipKey: clipKey, CAREFUL_PREFIX: CAREFUL_PREFIX
   };
   if (typeof module !== "undefined" && module.exports) module.exports = pure;
   if (typeof document === "undefined") return;
@@ -484,7 +603,6 @@
     return append(el, kids);
   }
   function clear(el) { while (el && el.firstChild) el.removeChild(el.firstChild); return el; }
-  function str(v) { return typeof v === "string" ? v : (typeof v === "number" ? String(v) : ""); }
 
   var SVGNS = "http://www.w3.org/2000/svg";
   function svgEl(tag, attrs) {
@@ -530,48 +648,13 @@
 
   /* ---------- data (defensive) ---------- */
   var RAW = global.HANYU_DATA || {};
-  function cleanItem(o) {
-    return o && typeof o === "object" && typeof o.zh === "string" && o.zh
-      ? { zh: o.zh, py: str(o.py), de: str(o.de) } : null;
-  }
-  var SCENARIOS = [];
-  var PHRASES = [];        /* flat list */
-  var BY_ID = {};          /* phrase id -> phrase */
-  var SCEN_BY_ID = {};
-  (Array.isArray(RAW.scenarios) ? RAW.scenarios : []).forEach(function (s, si) {
-    if (!s || typeof s !== "object" || typeof s.id !== "string" || SCEN_BY_ID[s.id]) return;
-    var sc = {
-      id: s.id, icon: str(s.icon), title: str(s.title) || s.id, zh: str(s.zh), py: str(s.py), intro: str(s.intro),
-      phrases: [], dialog: null,
-      tips: Array.isArray(s.tips) ? s.tips.filter(function (t) { return typeof t === "string" && t; }) : []
-    };
-    (Array.isArray(s.phrases) ? s.phrases : []).forEach(function (p, pi) {
-      var c = cleanItem(p);
-      if (!c) return;
-      c.id = typeof p.id === "string" && p.id && !BY_ID[p.id] ? p.id : s.id + "-x" + pi;
-      c.lit = str(p.lit); c.note = str(p.note); c.scenario = sc;
-      c.words = (Array.isArray(p.words) ? p.words : []).map(cleanItem).filter(Boolean);
-      sc.phrases.push(c); PHRASES.push(c); BY_ID[c.id] = c;
-    });
-    if (s.dialog && Array.isArray(s.dialog.lines)) {
-      var lines = s.dialog.lines.map(function (l) {
-        var c = cleanItem(l);
-        if (c) c.who = str(l.who) || "A";
-        return c;
-      }).filter(Boolean);
-      if (lines.length) sc.dialog = { title: str(s.dialog.title), lines: lines };
-    }
-    SCENARIOS.push(sc); SCEN_BY_ID[sc.id] = sc;
-  });
-  var PATTERNS = (Array.isArray(RAW.patterns) ? RAW.patterns : []).filter(function (p) {
-    return p && typeof p.zh === "string" && p.zh.indexOf("{x}") >= 0 && Array.isArray(p.fillers);
-  }).map(function (p, i) {
-    return {
-      id: str(p.id) || "muster-" + i, title: str(p.title), zh: p.zh, py: str(p.py), de: str(p.de), explain: str(p.explain),
-      fillers: p.fillers.map(cleanItem).filter(Boolean)
-    };
-  }).filter(function (p) { return p.fillers.length; });
-  var PRON = RAW.pronunciation && typeof RAW.pronunciation === "object" ? RAW.pronunciation : null;
+  var DATA = normalizeData(RAW);
+  var SCENARIOS = DATA.scenarios;
+  var PHRASES = DATA.phrases;      /* flat list */
+  var BY_ID = DATA.byId;           /* phrase id -> phrase */
+  var SCEN_BY_ID = DATA.scenById;
+  var PATTERNS = DATA.patterns;
+  var PRON = DATA.pron;
 
   function wordsValid(p) {
     if (!p.words || p.words.length < 3) return false;
@@ -646,6 +729,20 @@
     var unlockTried = false, unlockU = null, unlockDone = true, sessionSet = false;
     var RESTART_DELAY = 120, START_TIMEOUT = 4000, CAP = 20000;
 
+    /* Recorded clips (audio pack from gate.js) on one shared <audio> element: the media channel is not
+       silenced by the iOS ring/silent switch and needs no installed voice. Web Speech is the fallback. */
+    var gate = global.HANYU_GATE && typeof global.HANYU_GATE.audio === "function" ? global.HANYU_GATE : null;
+    var URLS = global.URL && typeof global.URL.createObjectURL === "function" ? global.URL : null;
+    var el = null;
+    if (gate && URLS && typeof global.Audio === "function") {
+      try { el = new global.Audio(); el.preload = "auto"; } catch (e) { el = null; }
+    }
+    var pack = null, packState = el ? "loading" : "none";   /* none | loading | ready | missing */
+    var packAsked = false, packWaiters = [], waitedOut = false;
+    var clip = null, clipUrl = null, audioUnlocked = false, lastSource = "", lastClipError = "";
+    var WAIT_PACK = 3000, PACK_DELAY = 800;
+    var SEQ_GAP = 450, SEQ_GAP_CAREFUL = 700;   /* pause between items; tones stand on their own */
+
     function now() { return Date.now(); }
 
     function pickVoice() {
@@ -710,13 +807,24 @@
       android: "Für die Aussprache braucht Android eine Sprachausgabe mit chinesischer Stimme: Einstellungen → System → Sprachen & Eingabe → Text-in-Sprache-Ausgabe. Installieren Sie dort die Sprachdaten für Chinesisch (z. B. über „Sprachdienste von Google“).",
       other: "Die Aussprache konnte nicht abgespielt werden. Bitte prüfen Sie Lautstärke und Sprachausgabe Ihres Geräts oder versuchen Sie einen anderen Browser."
     };
+    function packLabel() {
+      if (packState === "ready") return "Aufnahmen: " + (typeof pack.count === "number" ? pack.count + " geladen" : "geladen");
+      if (packState === "loading") return "Aufnahmen: lädt";
+      if (packState === "missing") return "Aufnahmen: nicht verfügbar";
+      return gate ? "Aufnahmen: vom Browser nicht unterstützt" : "";   /* no gate (standalone page): no pack at all */
+    }
+    /* One line the user can read out to us. reason (optional) right after the voice. */
+    function diagnose(reason) {
+      var p = platform();
+      return "Diagnose: " + p.label + " · " + voiceCount + " Stimmen, " + zhCount + " chinesisch · Stimme: " +
+        (voice && voice.name ? voice.name : "keine") + (reason ? " · " + reason : "") + (packLabel() ? " · " + packLabel() : "") +
+        (lastClipError ? " · Aufnahme-Fehler: " + lastClipError : "");
+    }
     var silentShown = false;
     function reportSilent(reason) {
       if (silentShown) return;
       silentShown = true;
-      var p = platform();
-      showNotice(SILENT_TEXT[p.kind], "Diagnose: " + p.label + " · " + voiceCount + " Stimmen, " + zhCount + " chinesisch · Stimme: " +
-        (voice && voice.name ? voice.name : "keine") + " · " + reason);
+      showNotice(SILENT_TEXT[platform().kind], diagnose(reason));
     }
     /* iOS in silent mode fires every event normally, so it cannot be detected: one quiet tip, remembered. */
     function muteTip() {
@@ -739,7 +847,8 @@
     function onGesture() {
       gestured = true; inGesture = true;
       setTimeout(function () { inGesture = false; }, 0);
-      if (unlockTried) return;
+      unlockAudio();
+      if (!synth || unlockTried) return;
       unlockTried = true;
       audioSession();
       /* An own utterance that never started is stuck: the tapped button's handler will cancel it and speak itself. */
@@ -752,7 +861,7 @@
       setTimeout(function () { unlockDone = true; }, 2000);
       try { synth.speak(u); } catch (e) { unlockDone = true; }
     }
-    if (synth) {
+    if (synth || el) {
       try {
         document.addEventListener("touchend", onGesture, true);
         document.addEventListener("click", onGesture, true);
@@ -771,7 +880,9 @@
       if (activeBtn) activeBtn.classList.remove("is-playing");
       activeBtn = null;
     }
-    function rate(slow) {
+    function rate(slow, careful) {
+      /* tone demonstrations: clearly slower than sentences */
+      if (careful) return slow ? (state.settings.slow ? 0.35 : 0.4) : (state.settings.slow ? 0.4 : 0.5);
       if (slow) return state.settings.slow ? 0.45 : 0.55;
       return state.settings.slow ? 0.55 : 0.85;
     }
@@ -779,16 +890,33 @@
     function speak(text, opts) {
       opts = opts || {};
       if (!opts.seq && seq) stopSeq();
+      if (!text) return ttsSpeak(text, opts);
+      /* Second press on the playing button stops it, unless nothing has ever been heard (a blocked auto-play): then play. */
+      if (!opts.seq && opts.btn && opts.btn === activeBtn && (curStarted || everStarted)) { stop(); return false; }
+      if (packState === "ready" && clipFor(text, opts)) return playClip(text, opts);
+      if (packState === "loading" && !waitedOut) return waitForPack(text, opts);
+      return ttsSpeak(text, opts);
+    }
+    /* Pack key for a request: the careful variant for tone demonstrations, else the text itself. */
+    function clipFor(text, opts) {
+      if (opts.careful && hasClip(clipKey(text, true))) return clipKey(text, true);
+      return hasClip(text) ? text : null;
+    }
+
+    /* ---- Web Speech ---- */
+    function ttsSpeak(text, opts) {
       if (!synth || !text) {
+        if (opts.onsource) opts.onsource("none");
         checkNotice(true);
         if (!synth) reportSilent("keine Sprachausgabe");
         if (opts.onerror) opts.onerror();
         return false;
       }
-      /* Second press on the playing button stops it, unless nothing has ever been heard (a blocked auto-play): then play. */
-      if (!opts.seq && opts.btn && opts.btn === activeBtn && (curStarted || everStarted)) { stop(); return false; }
+      haltClip();
+      lastSource = "Sprachsynthese";
+      if (opts.onsource) opts.onsource("tts");
       audioSession();
-      if (opts.btn && !opts.seq) muteTip();
+      if (opts.btn || opts.seq) muteTip();     /* only when Web Speech is really used */
       token++;
       var my = token, done = false, started = false, quiet = 0, t0 = 0, myPoll = null;
       var afterGesture = gestured, prev = current;
@@ -798,12 +926,14 @@
       var u = new global.SpeechSynthesisUtterance(text);
       u.lang = voiceLang();
       if (voice) u.voice = voice;
-      u.rate = typeof opts.rate === "number" ? opts.rate : rate(!!opts.slow);
+      u.rate = typeof opts.rate === "number" ? opts.rate : rate(!!opts.slow, !!opts.careful);
       u.pitch = 1;
       current = u; curStarted = false;
       function markStarted() {
+        var first = !started;
         started = true; everStarted = true;
         if (current === u) curStarted = true;
+        if (first && opts.onstart && my === token) opts.onstart("tts");
       }
       function finish(ok) {
         if (done || my !== token) return;
@@ -867,22 +997,184 @@
       if (s.timer) clearTimeout(s.timer);
       if (s.onstop) s.onstop();
     }
-    function stop() {
-      stopSeq();
-      token++;
+    function haltTts() {
       if (poll) { clearInterval(poll); poll = null; }
       if (delayTimer) { clearTimeout(delayTimer); delayTimer = null; }
       var own = !!current;
       current = null; curStarted = false;
       /* Do not cancel an idle engine (a cancel right before the next speak can swallow it) or the silent unlock. */
       if (synth && (own || (engineBusy() && unlockDone))) cancelEngine();
+    }
+    function stop() {
+      stopSeq();
+      token++;
+      haltTts();
+      haltClip();
       clearActive();
     }
+
+    /* ---- recorded clips ---- */
+    function silentWav() {
+      function le(n, bytes) { var s = ""; for (var i = 0; i < bytes; i++) { s += String.fromCharCode(n & 255); n = n >>> 8; } return s; }
+      var n = 400, d = "";
+      for (var i = 0; i < n; i++) d += String.fromCharCode(128);
+      return "data:audio/wav;base64," + global.btoa("RIFF" + le(36 + n, 4) + "WAVEfmt " + le(16, 4) + le(1, 2) + le(1, 2) +
+        le(8000, 4) + le(8000, 4) + le(1, 2) + le(8, 2) + "data" + le(n, 4) + d);
+    }
+    /* iOS lets an element play from script once it has played inside a tap: start a silent clip on the
+       first tap (synchronously, in the gesture), on the same element that plays everything later. */
+    function unlockAudio() {
+      if (!el || audioUnlocked) return;
+      audioUnlocked = true;
+      if (clip) return;
+      try {
+        el.src = silentWav();
+        var p = el.play();
+        if (p && typeof p.then === "function") p.then(null, function () { /* superseded or refused: harmless */ });
+      } catch (e) { /* ignore */ }
+    }
+    function packSettled(pk) {
+      if (packState !== "loading") return;
+      if (pk && typeof pk.has === "function" && typeof pk.blob === "function") { pack = pk; packState = "ready"; }
+      else packState = "missing";
+      var w = packWaiters; packWaiters = [];
+      w.forEach(function (f) { f(); });
+      if (noticeDeferred) checkNotice(noticeDeferred === "force");
+    }
+    function initPack() {
+      if (packState !== "loading" || packAsked) return;
+      packAsked = true;
+      var p = null;
+      try { p = gate.audio(); } catch (e) { p = null; }
+      if (!p || typeof p.then !== "function") { packSettled(null); return; }
+      p.then(packSettled, function () { packSettled(null); });
+    }
+    if (el) setTimeout(initPack, PACK_DELAY);
+    function hasClip(text) { try { return !!pack.has(text); } catch (e) { return false; } }
+    /* kind: "careful" (slow recording of a tone item), "plain" (normal recording) */
+    function clipRate(slow, r, kind, careful) {
+      if (typeof r === "number" && isFinite(r) && r > 0) return Math.max(0.5, Math.min(2, r / 0.85));
+      if (kind === "careful") return slow ? (state.settings.slow ? 0.75 : 0.8) : (state.settings.slow ? 0.9 : 1);
+      if (careful || slow) return state.settings.slow ? 0.6 : 0.7;   /* tone item without its careful clip: slowed sentence clip */
+      return state.settings.slow ? 0.7 : 1;
+    }
+    function releaseUrl() {
+      if (!clipUrl) return;
+      try { URLS.revokeObjectURL(clipUrl); } catch (e) { /* ignore */ }
+      clipUrl = null;
+    }
+    function haltClip() {
+      var j = clip;
+      clip = null;
+      if (j) {
+        j.done = true;
+        if (j.timer) { clearTimeout(j.timer); j.timer = null; }
+        try { el.pause(); } catch (e) { /* ignore */ }
+      }
+      releaseUrl();
+    }
+    /* Speak request while the pack is still loading: wait a little (the first tap already unlocked the element). */
+    function waitForPack(text, opts) {
+      initPack();
+      haltTts(); haltClip();
+      token++;
+      var my = token, settled = false;
+      setActive(opts.btn);
+      function go(timedOut) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        if (timedOut === true && packState === "loading") waitedOut = true;   /* slow download: do not make every tap wait */
+        if (my !== token) return;
+        if (packState === "ready" && clipFor(text, opts)) playClip(text, opts);
+        else ttsSpeak(text, opts);
+      }
+      var t = setTimeout(function () { go(true); }, WAIT_PACK);
+      packWaiters.push(go);
+      return true;
+    }
+    function playClip(text, opts) {
+      var key = clipFor(text, opts), blob = null;
+      try { blob = key ? pack.blob(key) : null; } catch (e) { blob = null; }
+      if (!blob) return ttsSpeak(text, opts);
+      haltTts();
+      haltClip();
+      token++;
+      var job = { my: token, text: text, key: key, opts: opts, url: null, started: false, done: false, timer: null };
+      try { job.url = URLS.createObjectURL(blob); } catch (e) { return ttsSpeak(text, opts); }
+      clip = job; clipUrl = job.url; audioUnlocked = true;
+      lastSource = "Aufnahme";
+      setActive(opts.btn);
+      if (opts.onsource) opts.onsource("clip");
+      var r = clipRate(!!opts.slow, opts.rate, key !== text ? "careful" : "plain", !!opts.careful);
+      try {
+        el.src = job.url;
+        /* loading resets playbackRate to defaultPlaybackRate: set both. Keep the pitch (tones!). */
+        el.defaultPlaybackRate = r; el.playbackRate = r;
+        el.preservesPitch = true; el.webkitPreservesPitch = true; el.mozPreservesPitch = true;
+      } catch (e) { /* ignore */ }
+      var p;
+      try { p = el.play(); } catch (e) { clipFailed(job, e && e.name ? e.name : "play"); return true; }
+      if (p && typeof p.then === "function") {
+        p.then(function () { clipStarted(job); }, function (e) { clipFailed(job, e && e.name ? e.name : "play"); });
+      }
+      job.timer = setTimeout(function () { clipFailed(job, "kein Start"); }, START_TIMEOUT);
+      return true;
+    }
+    function clipStarted(job) {
+      if (job !== clip || job.done || job.started) return;
+      job.started = true; everStarted = true; lastClipError = "";
+      if (job.timer) clearTimeout(job.timer);
+      job.timer = setTimeout(function () { clipDone(job, true); }, CAP);   /* never stuck "playing" */
+      if (job.opts.onstart && job.my === token) job.opts.onstart("clip");
+    }
+    function clipDone(job, ok) {
+      if (job !== clip || job.done) return;
+      job.done = true;
+      if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+      clip = null;
+      releaseUrl();
+      if (job.my !== token) return;
+      clearActive();
+      if (ok && job.opts.onend) job.opts.onend();
+      if (!ok && job.opts.onerror) job.opts.onerror();
+    }
+    /* Could not play: before it started, say it with Web Speech instead; afterwards it simply ends. */
+    function clipFailed(job, reason) {
+      if (job !== clip || job.done) return;
+      if (job.started) { clipDone(job, false); return; }
+      lastClipError = String(reason || "unbekannt");
+      job.done = true;
+      if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+      clip = null;
+      try { el.pause(); } catch (e) { /* ignore */ }
+      releaseUrl();
+      if (job.my !== token) return;
+      ttsSpeak(job.text, job.opts);
+    }
+    function current_clip_event(fn) {
+      return function () { var j = clip; if (j && !j.done && el.src === j.url) fn(j); };
+    }
+    if (el) {
+      try {
+        el.addEventListener("playing", current_clip_event(clipStarted));
+        el.addEventListener("ended", current_clip_event(function (j) { clipDone(j, true); }));
+        /* the system paused it (call, other app): over, like the end */
+        el.addEventListener("pause", current_clip_event(function (j) { if (j.started) clipDone(j, true); }));
+        el.addEventListener("error", current_clip_event(function (j) {
+          var c = el.error && el.error.code;
+          clipFailed(j, "Medienfehler" + (c ? " " + c : ""));
+        }));
+        if (!synth && global.addEventListener) global.addEventListener("pagehide", function () { stop(); });
+      } catch (e) { /* ignore */ }
+    }
+
     /* Play texts one after another. opts: onIndex(i), onstop(), slow */
     function sequence(texts, opts) {
       stop();
-      if (!synth) { checkNotice(true); reportSilent("keine Sprachausgabe"); if (opts.onstop) opts.onstop(); return; }
-      muteTip();
+      if (!synth && packState !== "ready" && packState !== "loading") {
+        checkNotice(true); reportSilent("keine Sprachausgabe"); if (opts.onstop) opts.onstop(); return;
+      }
       var s = { i: 0, timer: null, onstop: opts.onstop };
       seq = s;
       function step() {
@@ -890,17 +1182,20 @@
         if (s.i >= texts.length) { stopSeq(); return; }
         if (opts.onIndex) opts.onIndex(s.i);
         speak(texts[s.i], {
-          seq: true, slow: opts.slow,
-          onend: function () { if (seq !== s) return; s.i++; s.timer = setTimeout(step, 450); },
+          seq: true, slow: opts.slow, careful: opts.careful,
+          onend: function () { if (seq !== s) return; s.i++; s.timer = setTimeout(step, opts.careful ? SEQ_GAP_CAREFUL : SEQ_GAP); },
           onerror: function () { if (seq === s) stopSeq(); }
         });
       }
       step();
     }
 
-    var noticeShown = false;
+    var noticeShown = false, noticeDeferred = null;
     function checkNotice(force) {
       if (noticeShown) return;
+      if (packState === "loading") { if (force || !noticeDeferred) noticeDeferred = force ? "force" : "check"; return; }
+      noticeDeferred = null;
+      if (packState === "ready") return;      /* recordings cover what the page says */
       var msg = null;
       if (!synth) msg = "Ihr Browser unterstützt keine Sprachausgabe – die Hörfunktionen bleiben stumm, alles andere funktioniert.";
       else if (!voice && (voicesChecked || force)) msg = "Auf diesem Gerät ist keine chinesische Stimme installiert. Die Aussprache kann fehlen oder falsch klingen. Tipp: In den Systemeinstellungen unter Sprachausgabe eine Stimme für Chinesisch (Mandarin, China) hinzufügen.";
@@ -911,7 +1206,13 @@
     /* An empty voice list (common on Android) says nothing: the engine may still speak zh-CN by language tag. */
     setTimeout(function () { pickVoice(); checkNotice(); }, 1800);
 
-    return { speak: speak, stop: stop, sequence: sequence, available: !!synth, checkNotice: checkNotice };
+    return {
+      speak: speak, stop: stop, sequence: sequence, available: !!synth, checkNotice: checkNotice,
+      /* for the "Ton testen" status line */
+      diagnose: function () { return diagnose(""); },
+      SEQ_GAP: SEQ_GAP, SEQ_GAP_CAREFUL: SEQ_GAP_CAREFUL,
+      source: function () { return lastSource; }
+    };
   })();
 
   /* ---------- shared UI pieces ---------- */
@@ -944,12 +1245,12 @@
     if (opts.text) b.appendChild(h("span", { class: "hy-btn__text", text: opts.text }));
     b.addEventListener("click", function (e) {
       e.stopPropagation();
-      Speech.speak(typeof getText === "function" ? getText() : getText, { btn: b, slow: !!opts.slow });
+      Speech.speak(typeof getText === "function" ? getText() : getText, { btn: b, slow: !!opts.slow, careful: !!opts.careful });
     });
     return b;
   }
-  function audioPair(text) {
-    return h("div", { class: "hy-audio" }, [playBtn(text), playBtn(text, { slow: true })]);
+  function audioPair(text, careful) {
+    return h("div", { class: "hy-audio" }, [playBtn(text, { careful: careful }), playBtn(text, { slow: true, careful: careful })]);
   }
   function msg(text, cls) {
     return h("p", { class: "hy-msg" + (cls ? " " + cls : ""), text: text });
@@ -1036,6 +1337,39 @@
     noticeHost.appendChild(n);
   }
 
+  /* "Ton testen": plays 你好 and says what happened – the line a phone user can read out to us. */
+  function soundTest() {
+    var btn = h("button", { type: "button", class: "hy-btn hy-btn--small hy-soundtest__btn" }, [icon("play"), h("span", { class: "hy-btn__text", text: "Ton testen" })]);
+    var line = h("span", { class: "hy-soundtest__line" });
+    var diag = h("small", { class: "hy-soundtest__diag" });
+    var out = h("p", { class: "hy-soundtest__status", role: "status", "aria-live": "polite", hidden: true }, [line, diag]);
+    var SOURCE = { clip: "Aufnahme", tts: "Sprachsynthese", none: "keine – weder Aufnahme noch Sprachsynthese verfügbar" };
+    var run = 0;
+    function show(source, what) {
+      out.hidden = false;
+      line.textContent = "Quelle: " + (source ? SOURCE[source] || source : "wird ermittelt …") + " · " + what;
+      diag.textContent = Speech.diagnose();
+    }
+    btn.addEventListener("click", function () {
+      run++;
+      var my = run, source = "", started = false;
+      if (btn.classList.contains("is-playing")) { Speech.stop(); show(Speech.source() === "Aufnahme" ? "clip" : Speech.source() ? "tts" : "", "Wiedergabe angehalten."); return; }
+      show("", "Aufnahmen werden geladen …");
+      Speech.speak(TEST_TEXT, {
+        btn: btn,
+        onsource: function (src) { if (my !== run) return; source = src; started = false; show(src, src === "none" ? "Keine Wiedergabe möglich." : "Wiedergabe wird gestartet …"); },
+        onstart: function () { if (my !== run) return; started = true; show(source, "Wiedergabe läuft …"); },
+        onend: function () {
+          if (my !== run) return;
+          show(source, started ? "Wiedergabe gestartet und beendet. Nichts gehört? Bitte Lautstärke (und bei Sprachsynthese den Stummmodus) prüfen."
+            : "Wiedergabe gemeldet als beendet, aber nicht als gestartet.");
+        },
+        onerror: function () { if (my !== run) return; show(source, started ? "Wiedergabe abgebrochen." : "Wiedergabe nicht gestartet."); }
+      });
+    });
+    return h("div", { class: "hy-soundtest" }, [btn, out]);
+  }
+
   function buildShell() {
     clear(ROOT);
     ROOT.classList.add("hy--ready");
@@ -1069,6 +1403,7 @@
     tempo.appendChild(h("span", { class: "hy-seg__label", text: "Tempo" }));
     tempo.appendChild(bSlow); tempo.appendChild(bNorm);
     settings.appendChild(tempo);
+    settings.appendChild(soundTest());
     var resetBox = h("div", { class: "hy-reset" });
     function resetIdle() {
       clear(resetBox);
@@ -1472,20 +1807,7 @@
   }
 
   /* ---------- view: Satzbaukasten ---------- */
-  function splitTpl(t) {
-    var i = t.indexOf("{x}");
-    return i < 0 ? [t, ""] : [t.slice(0, i), t.slice(i + 3)];
-  }
-  function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
-  function compose(pt, f) {
-    var z = splitTpl(pt.zh), p = splitTpl(pt.py), d = splitTpl(pt.de);
-    return {
-      zh: z[0] + f.zh + z[1],
-      py: p[0] + (p[0].trim() === "" ? cap(f.py) : f.py) + p[1],
-      de: d[0] + (d[0].trim() === "" ? cap(f.de) : f.de) + d[1],
-      parts: { zh: z, py: p, de: d, fpy: p[0].trim() === "" ? cap(f.py) : f.py, fde: d[0].trim() === "" ? cap(f.de) : f.de }
-    };
-  }
+  /* splitTpl / compose: see the pure helpers above */
   function viewPatterns() {
     var v = els.view;
     v.appendChild(h("h2", { class: "hy-h2", text: "Satzbaukasten" }));
@@ -1574,12 +1896,12 @@
     s.appendChild(svgEl("circle", { cx: String(e[0]), cy: String(e[1]), r: "3", class: "hy-contour__end" }));
     return s;
   }
-  function exampleRow(ex) {
+  function exampleRow(ex, careful) {
     var c = cleanItem(ex);
     if (!c) return null;
     return h("div", { class: "hy-ex" }, [
       zhEl("span", c.zh, "hy-ex__zh"), pyEl("span", c.py, "hy-ex__py hy-py--keep"), h("span", { class: "hy-ex__de", text: c.de }),
-      h("span", { class: "hy-ex__play" }, playBtn(c.zh))
+      h("span", { class: "hy-ex__play" }, playBtn(c.zh, { careful: careful }))
     ]);
   }
   function examples(list) {
@@ -1611,7 +1933,8 @@
     });
 
     /* tones */
-    var tones = (Array.isArray(P.tones) ? P.tones : []).filter(function (t) { return t && typeof t === "object"; });
+    var PP = pronParts(P);   /* same filters as speechTexts() */
+    var tones = PP.tones;
     if (tones.length) {
       var grid = h("div", { class: "hy-tones" });
       var cards = [], seqTexts = [];
@@ -1628,7 +1951,7 @@
           ]),
           t.shape ? h("p", { class: "hy-tone__shape", text: str(t.shape) }) : null,
           t.tip ? h("p", { class: "hy-tone__tip", text: str(t.tip) }) : null,
-          ex ? exampleRow(ex) : null
+          ex ? exampleRow(ex, true) : null
         ]);
         cards.push(card);
         if (ex) seqTexts.push({ zh: ex.zh, py: ex.py, card: card });
@@ -1648,7 +1971,7 @@
           on = true; allBtn.setAttribute("aria-pressed", "true");
           clear(allBtn); append(allBtn, [icon("stop"), h("span", { class: "hy-btn__text", text: "Stopp" })]);
           Speech.sequence(seqTexts.map(function (s) { return s.zh; }), {
-            slow: true,
+            careful: true,
             onIndex: function (i) { cards.forEach(function (c) { c.classList.toggle("is-current", c === seqTexts[i].card); }); },
             onstop: resetAll
           });
@@ -1661,7 +1984,7 @@
     }
 
     /* pairs */
-    var pairs = (Array.isArray(P.pairs) ? P.pairs : []).filter(function (p) { return p && cleanItem(p.a) && cleanItem(p.b); });
+    var pairs = PP.pairs;
     if (pairs.length) {
       var pl = h("div", { class: "hy-pairs" });
       pairs.forEach(function (p) {
@@ -1670,7 +1993,7 @@
           return h("div", { class: "hy-pair__half" }, [
             h("span", { class: "hy-pair__tag", "aria-hidden": "true", text: tag }),
             zhEl("p", c.zh, "hy-pair__zh"), pyEl("p", c.py, "hy-py--keep"), h("p", { class: "hy-pair__de", text: c.de }),
-            playBtn(c.zh)
+            playBtn(c.zh, { careful: true })
           ]);
         }
         pl.appendChild(h("article", { class: "hy-card hy-pair" }, [
@@ -1682,7 +2005,7 @@
     }
 
     /* sounds */
-    var groups = (Array.isArray(P.sounds) ? P.sounds : []).filter(function (g) { return g && Array.isArray(g.items); });
+    var groups = PP.groups;
     groups.forEach(function (g, gi) {
       var box = h("div", {});
       if (g.intro) box.appendChild(h("p", { class: "hy-explain", text: str(g.intro) }));
@@ -1701,7 +2024,7 @@
     });
 
     /* rules */
-    var rules = (Array.isArray(P.rules) ? P.rules : []).filter(function (r) { return r && typeof r === "object"; });
+    var rules = PP.rules;
     if (rules.length) {
       var rl = h("div", { class: "hy-rules" });
       rules.forEach(function (r) {
@@ -2325,10 +2648,10 @@
       var variants = toneVariants(base);
       var correct = placeTone(base, toneOf(item.py));
       var big = h("button", { type: "button", class: "hy-btn hy-btn--primary hy-listen", "data-autofocus": "1" }, [icon("play"), h("span", { class: "hy-btn__text", text: "Anhören" })]);
-      big.addEventListener("click", function () { Speech.speak(item.zh, { btn: big }); });
+      big.addEventListener("click", function () { Speech.speak(item.zh, { btn: big, careful: true }); });
       stage.appendChild(h("div", { class: "hy-quiz__prompt" }, [
         h("p", { class: "hy-flash__hint", text: "Welchen Ton hören Sie?" }),
-        h("div", { class: "hy-listen__row" }, [big, playBtn(item.zh, { slow: true, text: "Langsam" })])
+        h("div", { class: "hy-listen__row" }, [big, playBtn(item.zh, { slow: true, text: "Langsam", careful: true })])
       ]));
       var list = h("div", { class: "hy-opts hy-opts--tones" });
       var after = h("div", { class: "hy-after" });
@@ -2342,7 +2665,7 @@
           if (!ok) b.classList.add("is-wrong");
           api.result(ok, { zh: item.zh, py: item.py, de: item.de });
           api.feedback(ok, ok ? "" : "Es war der " + toneOf(item.py) + ". Ton: " + item.py);
-          after.appendChild(h("div", { class: "hy-reveal-card" }, [zhEl("p", item.zh, "hy-quiz__zh hy-quiz__zh--small"), pyEl("p", item.py, "hy-py--keep"), h("p", { class: "hy-quiz__de", text: item.de }), audioPair(item.zh)]));
+          after.appendChild(h("div", { class: "hy-reveal-card" }, [zhEl("p", item.zh, "hy-quiz__zh hy-quiz__zh--small"), pyEl("p", item.py, "hy-py--keep"), h("p", { class: "hy-quiz__de", text: item.de }), audioPair(item.zh, true)]));
           api.nextButton(after);
         });
       });
@@ -2352,7 +2675,7 @@
         var n = parseInt(e.key, 10);
         if (!answered && n >= 1 && n <= 4) { e.preventDefault(); buttons[n - 1].click(); }
       };
-      Speech.speak(item.zh, { btn: big });
+      Speech.speak(item.zh, { btn: big, careful: true });
     }
   };
 

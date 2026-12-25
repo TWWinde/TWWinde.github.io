@@ -45,6 +45,7 @@ Cloudflare Worker (本目录 worker.js)
   | 路由 | 谁能用 | 作用 |
   |---|---|---|
   | `GET /hanyu/content[?have=<version>]` | 你或有效邀请 | 内容 + 版本;`have` 等于当前版本时只回 `unchanged: true`。401 = 无效凭证,403 = 已撤销,503 = 内容文件不存在 |
+  | `GET /hanyu/audio[?have=<version>]` | 你或有效邀请 | 录音包(二进制,`application/octet-stream`),版本在响应头 `X-Hanyu-Audio-Version`(已对跨域暴露);`have` 等于当前版本时只回 `{ unchanged: true, version }`。401/403 同上,404 = 没有录音包(页面改用浏览器语音合成),503 = 录音包损坏 |
   | `GET /hanyu/invites` | 只有你 | 邀请列表(新的在前,有效的带 code) |
   | `POST /hanyu/invites` | 只有你 | `{ name }`(1–60 字符)→ 新邀请 |
   | `DELETE /hanyu/invites/<id>` | 只有你 | 第一次撤销,第二次删除记录 |
@@ -57,6 +58,15 @@ Cloudflare Worker (本目录 worker.js)
   ```
 
   然后在笔记仓库(`~/Documents/notes`)提交并推送 `.hanyu/`。Worker 最迟约 2 分钟后发出新版本,页面会自动更新本地缓存。参数可改:`node hanyu-content.mjs <源目录> <输出文件>`。
+- **录音(手机上没声音的解决办法)**:iPhone 的静音开关会让浏览器语音合成(Web Speech)完全无声,很多安卓手机没有中文语音,App 内置浏览器常常根本没有语音合成。所以页面优先用 `<audio>` 播放预先录好的片段(走媒体声道,不受静音开关影响),只有没有对应录音时才退回 Web Speech。录音包 `.hanyu/audio.pack` 和内容一样只在私有笔记仓库里,**绝不能放进公开的主页仓库**。改了内容后在 Mac 上重新生成:
+
+  ```bash
+  cd notes-service && npm run hanyu-audio          # 或 node hanyu-audio.mjs [--voice Tingting] [源目录] [输出文件]
+  ```
+
+  脚本用 `app.js` 导出的 `speechTexts()` 列出页面会朗读的每一句(句子、逐词、对话、句型×填空、发音示例、数字 0–100、"Ton testen" 的 你好),用 macOS `say`(默认声音 Tingting)录音、`afconvert` 转成 AAC(.m4a,单声道 22.05 kHz 32 kbit/s,去掉 4 KB 的对齐填充)。片段按声音+文字缓存在 `~/Library/Caches/hanyu-audio/`,再跑只录新句子。声调示范(`toneTexts()`:四声卡片、声调对比、声调练习)另有一个放慢的版本,键名是 `tone:<文字>`:用 `say -r 30` 录,再不变调地拉长(WSOLA)到每个音节约 1 秒。
+  包格式:4 字节大端头长度 + UTF-8 JSON 头 `{ format: 1, version, mime: "audio/mp4", voice, careful: { prefix: "tone:", … }, items: { "<文字>": [偏移, 长度] } }` + 所有片段;偏移从头之后算起,键排序,内容不变时字节完全相同。生成后同样在笔记仓库提交并推送 `.hanyu/audio.pack`(约 4 MB)。
+  页面:登录后约 1 秒在后台下载录音包,存进浏览器的 IndexedDB(只存一份,带 `?have=` 检查更新;离线时用缓存;退出登录时删除)。设置面板("Anzeige und Sprechtempo einstellen")里的 **Ton testen** 会播放 你好,并显示用了录音还是语音合成、是否真的开始/结束,以及一行诊断信息(浏览器、语音、`Aufnahmen: N geladen / lädt / nicht verfügbar`),用户可以把这行读给你听。
 - 换 `SESSION_SECRET` 会让**所有邀请链接**同时失效(笔记本会话也一样);只想全部下线笔记本会话时改 `SESSION_VERSION` 即可,邀请链接不受影响。
 - 上线不需要新密钥,也不用改 `wrangler.toml`:页面和笔记本在同一个来源(`twwinde.github.io`),已经在允许列表里;部署新版 Worker 即可。
 
@@ -130,7 +140,7 @@ cd notes-service && npm test
 cd notes-service && npm run dev
 ```
 
-`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。中文学习页在 `http://localhost:4000/chinesisch/`:启动时会打印三个地址(有效邀请、已撤销邀请、你自己登录),内容在本机有 `~/Documents/notes/.hanyu/src` 时从那里生成,否则用一个很小的内置示例。
+`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。中文学习页在 `http://localhost:4000/chinesisch/`:启动时会打印三个地址(有效邀请、已撤销邀请、你自己登录),内容在本机有 `~/Documents/notes/.hanyu/src` 时从那里生成,否则用一个很小的内置示例。录音包 `~/Documents/notes/.hanyu/audio.pack` 存在时也一起放进假 GitHub(启动日志里有 `Hanyu audio:` 一行),否则页面用语音合成。
 
 ## 配置项
 
@@ -143,6 +153,7 @@ cd notes-service && npm run dev
 | `SESSION_DAYS` / `SESSION_VERSION` | wrangler.toml | 会话有效期 / 全部下线开关 |
 | `SHARE_CACHE_SECONDS` | wrangler.toml(可选) | 分享内容的缓存秒数,默认 20;0 为不缓存 |
 | `HANYU_CACHE_SECONDS` / `HANYU_CONTENT_CACHE_SECONDS` | wrangler.toml(可选) | 邀请登记表 / 学习内容的缓存秒数,默认 20 / 120;0 为不缓存 |
+| `HANYU_AUDIO_CACHE_SECONDS` | wrangler.toml(可选) | 录音包在 Worker 里的缓存秒数,默认 600;0 为不缓存 |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | secret | OAuth App |
 | `GITHUB_TOKEN` | secret | 只对 `TWWinde/notes` 有 Contents 读写权限的细粒度令牌 |
 | `SESSION_SECRET` | secret | 会话签名密钥,≥32 字符 |
