@@ -550,7 +550,65 @@
   /* Key of a clip in the audio pack: the exact text, or CAREFUL_PREFIX + text for the careful variant. */
   function clipKey(text, careful) { return careful ? CAREFUL_PREFIX + text : text; }
 
+  /* ---------- AI help (answers come from the Worker; never trusted blindly) ---------- */
+
+  /* Pinyin from the model is shown only if it fits the characters mechanically: every syllable valid,
+     one syllable per Chinese character (an erhua syllable may cover a following 儿). */
+  function aiPinyinOk(zh, py) {
+    if (typeof zh !== "string" || typeof py !== "string" || !py) return false;
+    if (/[0-9]/.test(py)) return false;
+    var chars = zh.split("").filter(function (c) { return CJK_CHAR.test(c); });
+    if (!chars.length) return false;
+    var units = pinyinUnits(py), ci = 0;
+    if (!units.length) return false;
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.tone === null) return false;
+      if (ci >= chars.length) return false;
+      ci++;
+      if (u.erhua && chars[ci] === "儿") ci++;
+    }
+    return ci === chars.length;
+  }
+
+  function aiText(v, max) {
+    if (typeof v !== "string") return "";
+    v = v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "");
+    return v.length > max ? v.slice(0, max) : v;
+  }
+  /* Worker answer -> what the page renders, or null. */
+  function aiCheckData(d) {
+    if (!d || typeof d !== "object" || ["correct", "acceptable", "wrong"].indexOf(d.verdict) < 0) return null;
+    var fb = aiText(d.feedback, 600);
+    if (!fb) return null;
+    var better = aiText(d.better, 120);
+    return { verdict: d.verdict, feedback: fb, better: hasCJK(better) ? better : "", betterPy: hasCJK(better) ? aiText(d.betterPy, 320) : "" };
+  }
+  function aiExplainData(d) {
+    if (!d || typeof d !== "object" || !Array.isArray(d.points)) return null;
+    var summary = aiText(d.summary, 600);
+    var points = d.points.map(function (x) { return aiText(x, 500); }).filter(Boolean).slice(0, 5);
+    if (!summary || !points.length) return null;
+    var examples = (Array.isArray(d.examples) ? d.examples : []).filter(function (e) { return e && typeof e === "object"; }).map(function (e) {
+      return { zh: aiText(e.zh, 80), py: aiText(e.py, 240), de: aiText(e.de, 240) };
+    }).filter(function (e) { return hasCJK(e.zh) && e.de; }).slice(0, 2);
+    return { summary: summary, points: points, examples: examples };
+  }
+  /* Explanation cache { items: { key: { t, d } } }: add one entry, keep the newest `cap`. */
+  var AI_CACHE_CAP = 60;
+  function aiCacheKey(id, version) { return String(id) + "@" + String(version || ""); }
+  function aiCacheAdd(cache, key, data, now, cap) {
+    var items = cache && cache.items && typeof cache.items === "object" ? cache.items : {};
+    var out = {};
+    Object.keys(items).forEach(function (k) { var e = items[k]; if (e && typeof e.t === "number" && e.d) out[k] = e; });
+    out[key] = { t: now, d: data };
+    var keys = Object.keys(out).sort(function (a, b) { return out[b].t - out[a].t; });
+    keys.slice(cap || AI_CACHE_CAP).forEach(function (k) { delete out[k]; });
+    return { v: 1, items: out };
+  }
+
   var pure = {
+    aiPinyinOk: aiPinyinOk, aiCheckData: aiCheckData, aiExplainData: aiExplainData, aiCacheKey: aiCacheKey, aiCacheAdd: aiCacheAdd,
     stripTones: stripTones, toneOf: toneOf, placeTone: placeTone, toneVariants: toneVariants,
     segmentWord: segmentWord, pinyinTokens: pinyinTokens, syllableCount: syllableCount,
     normalize: normalize, numberToChinese: numberToChinese, INTERVALS: INTERVALS,
@@ -678,6 +736,8 @@
       Object.keys(st.settings).forEach(function (k) {
         if (typeof raw.settings[k] === "boolean") st.settings[k] = raw.settings[k];
       });
+      /* AI help: undefined = not asked yet, true / false = the learner's choice */
+      if (typeof raw.settings.ai === "boolean") st.settings.ai = raw.settings.ai;
     }
     st.fav = flagMap(raw.fav); st.learned = flagMap(raw.learned); st.seen = flagMap(raw.seen);
     if (raw.box && typeof raw.box === "object") {
@@ -1208,6 +1268,8 @@
 
     return {
       speak: speak, stop: stop, sequence: sequence, available: !!synth, checkNotice: checkNotice,
+      /* a recording exists for exactly this text (generated sentences normally have none) */
+      hasClip: function (text) { return packState === "ready" && hasClip(text); },
       /* for the "Ton testen" status line */
       diagnose: function () { return diagnose(""); },
       SEQ_GAP: SEQ_GAP, SEQ_GAP_CAREFUL: SEQ_GAP_CAREFUL,
@@ -1268,6 +1330,121 @@
     return b;
   }
 
+  /* ---------- AI help (opt-in; only when the Worker says it is configured) ---------- */
+  var AI_GATE = global.HANYU_GATE && typeof global.HANYU_GATE.ai === "function" ? global.HANYU_GATE : null;
+  var AI_STORE_KEY = "hanyu.ai.v1";
+  var AI_MSG = {
+    offline: "KI-Hilfe gerade nicht erreichbar.",
+    rate: "Zu viele Anfragen – bitte kurz warten.",
+    mark: "KI-Erklärung – kann Fehler enthalten.",
+    markCheck: "KI-Prüfung – kann Fehler enthalten."
+  };
+  /* The feature flag of the content on screen (false without the gate, e.g. a standalone page). */
+  function aiFeature() {
+    try { return !!(AI_GATE && typeof AI_GATE.features === "function" && AI_GATE.features().ai === true); } catch (e) { return false; }
+  }
+  function aiVersion() {
+    try { return AI_GATE && typeof AI_GATE.version === "function" ? String(AI_GATE.version() || "") : ""; } catch (e) { return ""; }
+  }
+  /* -> Promise of { ok, data } | { ok: false, status, reason }; never rejects. */
+  function aiCall(kind, payload) {
+    var p;
+    try { p = AI_GATE.ai(kind, payload); } catch (e) { p = null; }
+    if (!p || typeof p.then !== "function") return Promise.resolve({ ok: false, status: 0, reason: "offline" });
+    return p.then(function (r) { return r && typeof r === "object" ? r : { ok: false, status: 0, reason: "failed" }; },
+      function () { return { ok: false, status: 0, reason: "offline" }; });
+  }
+  function aiErrorText(r) { return r && (r.status === 429 || r.reason === "rate") ? AI_MSG.rate : AI_MSG.offline; }
+  function aiCacheRead() {
+    try { var c = JSON.parse(global.localStorage.getItem(AI_STORE_KEY) || "null"); return c && typeof c === "object" ? c : { v: 1, items: {} }; } catch (e) { return { v: 1, items: {} }; }
+  }
+  function aiCacheGet(id) {
+    var e = (aiCacheRead().items || {})[aiCacheKey(id, aiVersion())];
+    return e && e.d ? aiExplainData(e.d) : null;
+  }
+  function aiCachePut(id, data) {
+    try { global.localStorage.setItem(AI_STORE_KEY, JSON.stringify(aiCacheAdd(aiCacheRead(), aiCacheKey(id, aiVersion()), data, Date.now(), AI_CACHE_CAP))); } catch (e) { /* quota etc. */ }
+  }
+  function setAiSetting(on) {
+    state.settings.ai = !!on;
+    save();
+    if (els.aiToggle) els.aiToggle.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  /* Chinese text from the model: characters, plus pinyin only when it passes the mechanical check. */
+  function aiZhBlock(zh, py, cls) {
+    var box = h("div", { class: "hy-ai__zh" + (cls ? " " + cls : "") }, [zhEl("p", zh, "hy-ai__hanzi")]);
+    if (aiPinyinOk(zh, py)) box.appendChild(pyEl("p", py, "hy-ai__py"));
+    if (Speech.hasClip(zh)) box.appendChild(h("div", { class: "hy-ai__play" }, playBtn(zh)));
+    return box;
+  }
+  /* Inline consent box (replaces the contents of `host`). */
+  function aiConsent(host, onYes, onNo) {
+    clear(host);
+    var yes = h("button", { type: "button", class: "hy-btn hy-btn--primary hy-btn--small", text: "Aktivieren" });
+    var no = h("button", { type: "button", class: "hy-btn hy-btn--small", text: "Nicht jetzt" });
+    var box = h("div", { class: "hy-ai hy-ai__consent", role: "group", "aria-label": "KI-Hilfe aktivieren?" }, [
+      h("p", { class: "hy-ai__title", text: "KI-Hilfe aktivieren?" }),
+      h("p", { class: "hy-ai__text", text: "Für die KI-Hilfe werden der Satz und Ihre Eingabe an den KI-Dienst DeepSeek (Anbieter aus China) gesendet – ohne Ihren Namen." }),
+      h("p", { class: "hy-ai__small", text: "Sie können das jederzeit in den Einstellungen unter „KI-Hilfe“ ändern." }),
+      h("div", { class: "hy-ai__btns" }, [yes, no])
+    ]);
+    yes.addEventListener("click", function (e) { e.stopPropagation(); setAiSetting(true); clear(host); onYes(); });
+    no.addEventListener("click", function (e) { e.stopPropagation(); setAiSetting(false); clear(host); if (onNo) onNo(); });
+    host.appendChild(box);
+    return box;
+  }
+  function aiStatus(host, text, cls) {
+    clear(host);
+    host.appendChild(h("p", { class: "hy-ai__status" + (cls ? " " + cls : ""), text: text }));
+  }
+  function aiRenderExplain(host, d) {
+    clear(host);
+    var kids = [
+      h("p", { class: "hy-ai__mark", text: AI_MSG.mark }),
+      h("p", { class: "hy-ai__summary", text: d.summary }),
+      h("ul", { class: "hy-ai__points" }, d.points.map(function (t) { return h("li", { text: t }); }))
+    ];
+    if (d.examples.length) {
+      kids.push(h("p", { class: "hy-ai__sub", text: d.examples.length === 1 ? "Variante" : "Varianten" }));
+      kids.push(h("div", { class: "hy-ai__examples" }, d.examples.map(function (e) {
+        return h("div", { class: "hy-ai__ex" }, [aiZhBlock(e.zh, e.py), h("p", { class: "hy-ai__de", text: e.de })]);
+      })));
+    }
+    host.appendChild(h("div", { class: "hy-ai__card" }, kids));
+  }
+  var aiUid = 0;
+  /* "Erklären" button + inline panel for phrase p. Returns { btn, panel, el } (el = both, stacked). */
+  function explainWidget(p) {
+    aiUid++;
+    var pid = "hy-ai-x-" + aiUid, busy = false;
+    var btn = h("button", { type: "button", class: "hy-btn hy-btn--small hy-ai__btn", "aria-expanded": "false", "aria-controls": pid, text: "Erklären" });
+    var body = h("div", { class: "hy-ai__body", "aria-live": "polite" });
+    var panel = h("div", { class: "hy-ai hy-ai__panel", id: pid, hidden: true }, body);
+    function load() {
+      var cached = aiCacheGet(p.id);
+      if (cached) { aiRenderExplain(body, cached); return; }
+      if (state.settings.ai !== true) { aiConsent(body, load, function () { close(); }); return; }
+      if (busy) return;
+      busy = true;
+      aiStatus(body, "KI erklärt den Satz …", "is-busy");
+      aiCall("explain", { id: p.id }).then(function (r) {
+        busy = false;
+        var d = r.ok ? aiExplainData(r.data) : null;
+        if (d) { aiCachePut(p.id, d); aiRenderExplain(body, d); }
+        else aiStatus(body, r.ok ? AI_MSG.offline : aiErrorText(r), "is-quiet");
+      });
+    }
+    function close() { panel.hidden = true; btn.setAttribute("aria-expanded", "false"); }
+    btn.addEventListener("click", function (e) {
+      e.stopPropagation();
+      if (!panel.hidden) { close(); return; }
+      panel.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+      load();
+    });
+    return { btn: btn, panel: panel, el: h("div", { class: "hy-ai__wrap" }, [h("div", { class: "hy-ai__bar" }, btn), panel]) };
+  }
+
   /* Phrase card. opts: { link: true (show scenario link), label: string, actions: false } */
   function phraseCard(p, opts) {
     opts = opts || {};
@@ -1309,6 +1486,7 @@
       det.appendChild(tiles);
       card.appendChild(det);
     }
+    if (hasId && opts.actions !== false && aiFeature()) card.appendChild(explainWidget(p).el);
     if (opts.link && opts.linkHref) {
       card.appendChild(h("a", { class: "hy-cardlink", href: opts.linkHref, text: opts.linkText || "Zur Situation" }));
     } else if (opts.link && p.scenario) {
@@ -1390,6 +1568,11 @@
     settings.appendChild(setToggle("Pinyin", "pinyin", "Pinyin anzeigen"));
     settings.appendChild(setToggle("Deutsch", "german", "Deutsche Übersetzung anzeigen (aus: zum Selbsttest per Klick aufdecken)"));
     settings.appendChild(setToggle("Töne farbig", "tones", "Pinyin-Silben nach Ton einfärben"));
+    if (aiFeature()) {
+      els.aiToggle = toggleBtn("KI-Hilfe", state.settings.ai === true, function (on) { setAiSetting(on); }, "hy-chip hy-chip--ai");
+      els.aiToggle.setAttribute("title", "KI-Prüfung und KI-Erklärungen (Satz und Eingabe gehen an DeepSeek, ohne Ihren Namen)");
+      settings.appendChild(els.aiToggle);
+    }
     var tempo = h("div", { class: "hy-seg", role: "group", "aria-label": "Sprechtempo" });
     var bSlow = h("button", { type: "button", class: "hy-seg__btn", text: "langsam" });
     var bNorm = h("button", { type: "button", class: "hy-seg__btn", text: "normal" });
@@ -2317,7 +2500,7 @@
       var flipped = false;
       var graded = false;      /* the card's result is recorded (self-rated or typed check) – never count it twice */
       var typed = null;        /* typed-answer state, German -> Chinese only (see answerArea) */
-      var cardEl = null, backEl = null, actionsEl = null;
+      var cardEl = null, backEl = null, actionsEl = null, explain = null;
       function draw() {
         clear(stage);
         var dir = state.fcDir;
@@ -2329,6 +2512,11 @@
         var back = dir === "de"
           ? h("div", { class: "hy-flash__back" }, [zhEl("p", p.zh, "hy-flash__zh"), pyEl("p", p.py), audioPair(p.zh)])
           : h("div", { class: "hy-flash__back" }, [h("p", { class: "hy-flash__de", text: p.de }), p.lit ? h("p", { class: "hy-lit", text: "Wörtlich: " + p.lit }) : null]);
+        /* "Erklären" once the answer side is visible (kept across redraws) */
+        if (aiFeature() && p.id && BY_ID[p.id] === p) {
+          if (!explain) explain = explainWidget(p);
+          back.appendChild(explain.el);
+        }
         back.hidden = !flipped;
         var card = h("div", { class: "hy-card hy-flash" + (flipped ? " is-flipped" : "") }, [front, back]);
         card.addEventListener("click", function (e) {
@@ -2383,13 +2571,14 @@
         var btn = h("button", { type: "button", class: "hy-btn hy-answer__check", text: "Prüfen" });
         var status = h("div", { class: "hy-answer__status", role: "status", "aria-live": "polite" });
         var detail = h("div", { class: "hy-answer__detail" });
+        var aiBox = h("div", { class: "hy-answer__ai", "aria-live": "polite" });
         var box = h("div", { class: "hy-answer" }, [
           h("label", { class: "hy-label hy-answer__label", for: id, text: "Ihre Antwort auf Chinesisch" }),
           h("div", { class: "hy-answer__row" }, [input, btn]),
           h("p", { class: "hy-answer__hint", id: id + "-hint", text: "Schriftzeichen oder Pinyin, Töne freiwillig (nǐ hǎo oder ni3 hao3). Eine chinesische Tastatur lässt sich in den Einstellungen Ihres Geräts hinzufügen." }),
-          status, detail
+          status, detail, aiBox
         ]);
-        typed = { box: box, input: input, btn: btn, status: status, detail: detail, checked: false, composing: false, res: null, before: null };
+        typed = { box: box, input: input, btn: btn, status: status, detail: detail, ai: aiBox, checked: false, composing: false, res: null, before: null };
         input.addEventListener("compositionstart", function () { typed.composing = true; });
         input.addEventListener("compositionend", function () { typed.composing = false; });
         input.addEventListener("keydown", function (e) {
@@ -2432,6 +2621,45 @@
         clear(actionsEl);
         afterCheckActions(actionsEl);
         Speech.speak(p.zh, { btn: backEl.querySelector(".hy-play") });
+        if (!res.ok) aiSecondOpinion(t);
+      }
+
+      /* ---- AI grading: only for answers the local check did not accept ---- */
+      function aiSecondOpinion(t) {
+        if (!aiFeature() || !p.id || BY_ID[p.id] !== p || state.settings.ai === false) return;
+        var answer = String(t.input.value || "").replace(/^\s+|\s+$/g, "");
+        if (!answer || answer.length > 200) return;
+        if (state.settings.ai !== true) { aiConsent(t.ai, function () { aiGrade(t, answer); }); return; }
+        aiGrade(t, answer);
+      }
+      function aiGrade(t, answer) {
+        var mine = s, idx = s.i;
+        aiStatus(t.ai, "KI prüft Ihre Antwort …", "is-busy");
+        aiCall("check", { id: p.id, answer: answer }).then(function (r) {
+          if (session !== mine || mine.i !== idx || typed !== t) return;   /* card no longer on screen */
+          var d = r.ok ? aiCheckData(r.data) : null;
+          if (!d) { aiStatus(t.ai, r.ok ? AI_MSG.offline : aiErrorText(r), "is-quiet"); return; }
+          clear(t.ai);
+          var box = h("div", { class: "hy-ai hy-ai__verdict is-" + d.verdict }, [
+            h("p", { class: "hy-ai__mark", text: AI_MSG.markCheck }),
+            h("p", { class: "hy-ai__feedback", text: d.feedback })
+          ]);
+          if (d.verdict === "correct" || d.verdict === "acceptable") {
+            var changed = knownAnyway(t, "ai");   /* no-op if the learner already overrode it */
+            clear(t.status);
+            t.status.className = "hy-answer__status is-ok";
+            append(t.status, [h("strong", { text: d.verdict === "acceptable" ? "Richtig – andere Formulierung." : "Richtig." }),
+              " ", h("span", { class: "hy-answer__counted", text: changed ? "Nach KI-Prüfung als „Gewusst“ gezählt." : "Als „Gewusst“ gezählt." })]);
+            if (d.verdict === "acceptable" && d.better) {
+              box.appendChild(h("p", { class: "hy-ai__label", text: "Ihr Satz:" }));
+              box.appendChild(aiZhBlock(d.better, d.betterPy));
+            }
+          } else if (d.better && stripPunct(d.better) !== stripPunct(p.zh)) {
+            box.appendChild(h("p", { class: "hy-ai__label", text: "Besser:" }));
+            box.appendChild(aiZhBlock(d.better, d.betterPy));
+          }
+          t.ai.appendChild(box);
+        });
       }
       function showVerdict(t, res) {
         var head = res.verdict === "correct" ? "Richtig!" : res.verdict === "close" ? "Fast richtig." : "Leider falsch.";
@@ -2440,27 +2668,34 @@
         append(t.status, [h("strong", { text: head }), res.summary ? " " + res.summary : "",
           " ", h("span", { class: "hy-answer__counted", text: res.ok ? "Als „Gewusst“ gezählt." : "Als „Nicht gewusst“ gezählt." })]);
       }
+      /* Turn the recorded "Nicht gewusst" into "Gewusst" – once (manual override or AI verdict). */
+      function knownAnyway(t, how) {
+        if (!t || !t.checked || t.recorded) return false;
+        t.recorded = true;
+        /* undo the "Nicht gewusst" record, then count it as "Gewusst" */
+        if (t.before.box) state.box[p.id] = t.before.box; else delete state.box[p.id];
+        if (t.before.seen) state.seen[p.id] = t.before.seen; else delete state.seen[p.id];
+        if (t.before.learned) state.learned[p.id] = t.before.learned; else delete state.learned[p.id];
+        review(p, true, true);
+        var mi = s.mistakes.lastIndexOf(p);
+        if (mi >= 0) s.mistakes.splice(mi, 1);
+        s.score++;
+        var counted = t.status.querySelector(".hy-answer__counted");
+        if (counted && how !== "ai") counted.textContent = "Doch als „Gewusst“ gezählt.";
+        var over = actionsEl && actionsEl.querySelector(".hy-answer__override");
+        if (over) {
+          var hadFocus = document.activeElement === over;
+          over.parentNode.removeChild(over);
+          var nx = actionsEl.querySelector(".hy-next");
+          if (nx && (how !== "ai" || hadFocus)) { try { nx.focus({ preventScroll: true }); } catch (e) { nx.focus(); } }
+        }
+        return true;
+      }
       function afterCheckActions(actions) {
         var t = typed;
         if (t && t.checked && !t.recorded) {
           var over = h("button", { type: "button", class: "hy-btn hy-btn--small hy-btn--ghost hy-answer__override", text: "Ich wusste es trotzdem" });
-          over.addEventListener("click", function () {
-            if (t.recorded) return;
-            t.recorded = true;
-            /* undo the "Nicht gewusst" record, then count it as "Gewusst" */
-            if (t.before.box) state.box[p.id] = t.before.box; else delete state.box[p.id];
-            if (t.before.seen) state.seen[p.id] = t.before.seen; else delete state.seen[p.id];
-            if (t.before.learned) state.learned[p.id] = t.before.learned; else delete state.learned[p.id];
-            review(p, true, true);
-            var mi = s.mistakes.lastIndexOf(p);
-            if (mi >= 0) s.mistakes.splice(mi, 1);
-            s.score++;
-            var counted = t.status.querySelector(".hy-answer__counted");
-            if (counted) counted.textContent = "Doch als „Gewusst“ gezählt.";
-            if (over.parentNode) over.parentNode.removeChild(over);
-            var nx = actions.querySelector(".hy-next");
-            if (nx) { try { nx.focus({ preventScroll: true }); } catch (e) { nx.focus(); } }
-          });
+          over.addEventListener("click", function () { knownAnyway(t, "manual"); });
           actions.appendChild(over);
         }
         api.nextButton(actions);

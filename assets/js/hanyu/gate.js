@@ -3,6 +3,7 @@
    fetches the learning content, sets window.HANYU_DATA and only then injects app.js.
    Owners additionally get an invite admin panel. Afterwards it loads the recorded pronunciation
    (/hanyu/audio, cached in IndexedDB) for app.js: window.HANYU_GATE.audio().
+   Optional AI help (only when the Worker reports features.ai): window.HANYU_GATE.ai(kind, payload).
    Vanilla ES5, no dependencies. Pure helpers are exported for node tests. */
 (function (global) {
   "use strict";
@@ -85,6 +86,24 @@
     return "/hanyu/content" + (have ? "?have=" + encodeURIComponent(have) : "");
   }
 
+  function aiPath(kind) {
+    return kind === "check" || kind === "explain" ? "/hanyu/ai/" + kind : null;
+  }
+
+  /* Features object from a /hanyu/content answer (or the cache): only known flags, booleans. */
+  function cleanFeatures(f) {
+    return { ai: !!(f && typeof f === "object" && f.ai === true) };
+  }
+
+  /* What a failed AI request means for the page: offline | rate | unavailable | auth | failed. */
+  function aiReason(status) {
+    if (status === 0) return "offline";
+    if (status === 429) return "rate";
+    if (status === 503) return "unavailable";
+    if (status === 401 || status === 403) return "auth";
+    return "failed";
+  }
+
   function audioPath(have) {
     return "/hanyu/audio" + (have ? "?have=" + encodeURIComponent(have) : "");
   }
@@ -162,7 +181,7 @@
 
   var pure = {
     extractCode: extractCode, isCode: isCode, cleanUrl: cleanUrl, apiBase: apiBase,
-    contentPath: contentPath, audioPath: audioPath, parsePack: parsePack, invitePath: invitePath, inviteLink: inviteLink, loginUrl: loginUrl,
+    contentPath: contentPath, audioPath: audioPath, aiPath: aiPath, cleanFeatures: cleanFeatures, aiReason: aiReason, parsePack: parsePack, invitePath: invitePath, inviteLink: inviteLink, loginUrl: loginUrl,
     cleanName: cleanName, classify: classify, validCache: validCache, formatDate: formatDate
   };
   if (typeof module !== "undefined" && module.exports) module.exports = pure;
@@ -180,7 +199,7 @@
   var API = apiBase(ROOT.getAttribute("data-api"));
   var APP_SRC = ROOT.getAttribute("data-app") || "";
   var K_INVITE = "hanyu.invite", K_CONTENT = "hanyu.content", K_TOKEN = "nb_token";
-  var TIMEOUT_MS = 20000;
+  var TIMEOUT_MS = 20000, AI_TIMEOUT_MS = 25000;
   var AUDIO_DB = "hanyu-audio", AUDIO_STORE = "pack", AUDIO_KEY = "current";
   var AUDIO_TIMEOUT_MS = 120000, AUDIO_DELAY_MS = 1200;
   var loc = global.location;
@@ -195,8 +214,8 @@
     if (!raw) return null;
     try { var c = JSON.parse(raw); return validCache(c) ? c : null; } catch (e) { return null; }
   }
-  function writeCache(version, content, viewer) {
-    var ok = lsSet(K_CONTENT, JSON.stringify({ version: version, content: content, viewer: viewer || null }));
+  function writeCache(version, content, viewer, features) {
+    var ok = lsSet(K_CONTENT, JSON.stringify({ version: version, content: content, viewer: viewer || null, features: cleanFeatures(features) }));
     if (!ok) lsDel(K_CONTENT); /* do not leave a stale copy behind */
   }
   /* done (optional) runs once the audio cache is gone; synchronously when there is no IndexedDB. */
@@ -204,7 +223,7 @@
 
   /* ---------- network ---------- */
   /* Resolves to { status, data }; status 0 = no connection / timeout. Never rejects. */
-  function request(method, path, cred, body) {
+  function request(method, path, cred, body, timeoutMs) {
     return new Promise(function (resolve) {
       if (!API || typeof global.fetch !== "function") { resolve({ status: 0, data: null }); return; }
       var done = false, timer = null, ctrl = null;
@@ -213,7 +232,7 @@
       var opts = { method: method, headers: headers, cache: "no-store" };
       if (body !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
       try { if (typeof global.AbortController === "function") { ctrl = new global.AbortController(); opts.signal = ctrl.signal; } } catch (e) { ctrl = null; }
-      timer = setTimeout(function () { if (ctrl) { try { ctrl.abort(); } catch (e) { /* ignore */ } } finish({ status: 0, data: null }); }, TIMEOUT_MS);
+      timer = setTimeout(function () { if (ctrl) { try { ctrl.abort(); } catch (e) { /* ignore */ } } finish({ status: 0, data: null }); }, timeoutMs || TIMEOUT_MS);
       var p;
       try { p = global.fetch(API + path, opts); } catch (e) { finish({ status: 0, data: null }); return; }
       p.then(function (res) {
@@ -375,7 +394,7 @@
         btn.disabled = false;
         if (r.kind === "ok") {
           lsSet(K_INVITE, code);
-          startApp(r.content, r.viewer, false, code);
+          startApp(r.content, r.viewer, false, code, r);
           return;
         }
         if (r.kind === "unauthorized" || r.kind === "revoked") forgetInvite();
@@ -422,7 +441,7 @@
   }
 
   /* ---------- content ---------- */
-  /* -> { kind: ok|unauthorized|revoked|unreachable, content, viewer, version } */
+  /* -> { kind: ok|unauthorized|revoked|unreachable, content, viewer, version, features } */
   function fetchContent(cred, cache) {
     var have = cache ? cache.version : "";
     return request("GET", contentPath(have), cred).then(function (r) {
@@ -430,12 +449,15 @@
       if (kind !== "ok") return { kind: kind, status: r.status };
       var d = r.data || {};
       var viewer = d.viewer && typeof d.viewer === "object" ? d.viewer : { role: "guest", name: "" };
+      var features = cleanFeatures(d.features);
       if (d.unchanged === true && cache && d.version === cache.version) {
-        return { kind: "ok", content: cache.content, viewer: viewer, version: cache.version };
+        /* keep the cached flags in step (offline starts use them) */
+        if (cleanFeatures(cache.features).ai !== features.ai) writeCache(cache.version, cache.content, cache.viewer, features);
+        return { kind: "ok", content: cache.content, viewer: viewer, version: cache.version, features: features };
       }
       if (d.content && typeof d.content === "object" && Array.isArray(d.content.scenarios)) {
-        if (typeof d.version === "string" && d.version) writeCache(d.version, d.content, viewer);
-        return { kind: "ok", content: d.content, viewer: viewer, version: d.version };
+        if (typeof d.version === "string" && d.version) writeCache(d.version, d.content, viewer, features);
+        return { kind: "ok", content: d.content, viewer: viewer, version: d.version, features: features };
       }
       /* "unchanged" for a version we do not hold (or a malformed body): ask once more without ?have */
       if (have) return fetchContent(cred, null);
@@ -444,10 +466,13 @@
   }
 
   var started = false;
-  function startApp(content, viewer, offline, cred) {
+  /* meta: { version, features } of the content being shown */
+  function startApp(content, viewer, offline, cred, meta) {
     if (started) return;
     started = true;
     appCred = cred || null;
+    appVersion = meta && typeof meta.version === "string" ? meta.version : "";
+    appFeatures = cleanFeatures(meta && meta.features);
     global.HANYU_DATA = {
       scenarios: Array.isArray(content.scenarios) ? content.scenarios : [],
       patterns: Array.isArray(content.patterns) ? content.patterns : [],
@@ -499,11 +524,11 @@
     function attempt(i) {
       var c = cands[i];
       return fetchContent(c.cred, cache).then(function (r) {
-        if (r.kind === "ok") { startApp(r.content, r.viewer, false, c.cred); return "app"; }
+        if (r.kind === "ok") { startApp(r.content, r.viewer, false, c.cred, r); return "app"; }
         if (r.kind === "unreachable") {
           if (cache) {
             var v = cache.viewer && typeof cache.viewer === "object" ? cache.viewer : { role: c.role, name: "" };
-            startApp(cache.content, { role: c.role, name: v.role === c.role ? v.name : "", offline: true }, true, c.cred);
+            startApp(cache.content, { role: c.role, name: v.role === c.role ? v.name : "", offline: true }, true, c.cred, cache);
             return "offline";
           }
           var b = showRetry();
@@ -528,7 +553,26 @@
      Recorded pronunciation (audio pack)
      ===================================================================== */
 
-  var appCred = null, audioPromise = null;
+  var appCred = null, audioPromise = null, appVersion = "", appFeatures = cleanFeatures(null);
+
+  /* =====================================================================
+     AI help (grading, explanations) – proxied by the Worker
+     ===================================================================== */
+
+  /* Promise of { ok: true, data } or { ok: false, status, reason }; never rejects. The Worker looks the
+     phrase up itself, so payload is only { id } (+ answer for "check"). */
+  function aiRequest(kind, payload) {
+    var path = aiPath(kind);
+    if (!path || !started || !appCred || !appFeatures.ai || !payload || typeof payload !== "object") {
+      return Promise.resolve({ ok: false, status: 0, reason: "unavailable" });
+    }
+    var body = { id: String(payload.id == null ? "" : payload.id) };
+    if (kind === "check") body.answer = String(payload.answer == null ? "" : payload.answer);
+    return request("POST", path, appCred, body, AI_TIMEOUT_MS).then(function (r) {
+      if (r.status === 200 && r.data && typeof r.data === "object" && !Array.isArray(r.data)) return { ok: true, data: r.data };
+      return { ok: false, status: r.status, reason: aiReason(r.status) };
+    }, function () { return { ok: false, status: 0, reason: "offline" }; });
+  }
 
   function idbFactory() { try { return global.indexedDB || null; } catch (e) { return null; } }
   /* One short-lived connection per operation (so deleteDatabase is never blocked by us). Never rejects. */
@@ -876,5 +920,10 @@
   /* ---------- go ---------- */
   takeUrlCredentials();
   var ready = run(false);
-  global.HANYU_GATE = { ready: ready, audio: loadAudio };
+  global.HANYU_GATE = {
+    ready: ready, audio: loadAudio, ai: aiRequest,
+    /* flags of the content on screen ({ ai }), and its version (cache keys) */
+    features: function () { return { ai: appFeatures.ai }; },
+    version: function () { return appVersion; }
+  };
 })(typeof window !== "undefined" ? window : this);

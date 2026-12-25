@@ -2,6 +2,7 @@
 //   - Worker on http://localhost:8787 backed by an in-memory fake GitHub
 //   - notes page on http://localhost:4000/notes/ (uses the live site CSS for the theme)
 //   - Chinese-learning page on http://localhost:4000/chinesisch/
+//   - AI help answered by an in-process fake DeepSeek (canned answers; no key, no network)
 // Prints ready-to-open URLs that already carry a session token or an invite code.
 // Does not depend on the working directory: every path is resolved from this file.
 import http from "node:http";
@@ -9,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { installFakeGitHub, testEnv } from "./fake-github.mjs";
+import { FAKE_DEEPSEEK_URL, cannedReply, installFakeDeepSeek } from "./fake-deepseek.mjs";
 import worker, { utf8ToB64 } from "../worker.js";
 import { buildContent, contentStats, DEFAULT_SRC } from "../hanyu-content.mjs";
 import { DEFAULT_OUT as AUDIO_PACK, parsePack } from "../hanyu-audio.mjs";
@@ -16,6 +18,11 @@ import { DEFAULT_OUT as AUDIO_PACK, parsePack } from "../hanyu-audio.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const site = path.resolve(here, "../..");
 const gh = installFakeGitHub();
+// Answers like a slow-ish model would, so the page's waiting states are visible.
+installFakeDeepSeek(async (body) => {
+  await new Promise((r) => setTimeout(r, 900));
+  return cannedReply(body);
+});
 gh.files.set("README.md", { content: utf8ToB64("# Notes\n\nPrivate notebook."), sha: "a".repeat(40) });
 gh.files.set("research/structured-pruning.md", {
   content: utf8ToB64("# Structured pruning\n\n- remove whole heads\n- **physically** shrink tensors\n\n```python\nprint('hi')\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"),
@@ -108,7 +115,12 @@ if (fs.existsSync(AUDIO_PACK)) {
   }
 }
 
-const env = { ...testEnv, ALLOWED_ORIGINS: "http://localhost:4000,http://127.0.0.1:4000" };
+const env = {
+  ...testEnv,
+  ALLOWED_ORIGINS: "http://localhost:4000,http://127.0.0.1:4000",
+  DEEPSEEK_API_KEY: "dev-dummy-key",
+  DEEPSEEK_BASE_URL: FAKE_DEEPSEEK_URL,
+};
 
 function exitOnListenError(port) {
   return (err) => {
@@ -213,6 +225,7 @@ const page = "http://localhost:4000/chinesisch/";
 console.log("Open:", notesUrl);
 console.log(`Hanyu content: ${hanyuSource} (${s.scenarios} scenarios, ${s.phrases} phrases, ${s.patterns} patterns)`);
 console.log(`Hanyu audio:   ${hanyuAudio}`);
+console.log("Hanyu AI help: FAKED – canned answers from test/fake-deepseek.mjs (an answer with 哪里 is \"acceptable\", everything else \"wrong\"); DeepSeek is never called.");
 console.log("Guest link:  ", `${page}?invite=${guest.code}`);
 console.log("Revoked link:", `${page}?invite=${revoked.code}`);
 console.log("Owner link:  ", `${page}#nb_token=${ownerToken}`);

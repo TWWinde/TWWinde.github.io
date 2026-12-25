@@ -44,7 +44,9 @@ Cloudflare Worker (本目录 worker.js)
 
   | 路由 | 谁能用 | 作用 |
   |---|---|---|
-  | `GET /hanyu/content[?have=<version>]` | 你或有效邀请 | 内容 + 版本;`have` 等于当前版本时只回 `unchanged: true`。401 = 无效凭证,403 = 已撤销,503 = 内容文件不存在 |
+  | `GET /hanyu/content[?have=<version>]` | 你或有效邀请 | 内容 + 版本 + `features: { ai }`(是否配置了 KI-Hilfe);`have` 等于当前版本时只回 `unchanged: true`(也带 `features`)。401 = 无效凭证,403 = 已撤销,503 = 内容文件不存在 |
+  | `POST /hanyu/ai/check` | 你或有效邀请 | KI 批改(见下文 KI-Hilfe):`{ id, answer }` → `{ verdict, feedback, better, betterPy }` |
+  | `POST /hanyu/ai/explain` | 你或有效邀请 | KI 讲解句子:`{ id }` → `{ summary, points, examples }` |
   | `GET /hanyu/audio[?have=<version>]` | 你或有效邀请 | 录音包(二进制,`application/octet-stream`),版本在响应头 `X-Hanyu-Audio-Version`(已对跨域暴露);`have` 等于当前版本时只回 `{ unchanged: true, version }`。401/403 同上,404 = 没有录音包(页面改用浏览器语音合成),503 = 录音包损坏 |
   | `GET /hanyu/invites` | 只有你 | 邀请列表(新的在前,有效的带 code) |
   | `POST /hanyu/invites` | 只有你 | `{ name }`(1–60 字符)→ 新邀请 |
@@ -67,8 +69,20 @@ Cloudflare Worker (本目录 worker.js)
   脚本用 `app.js` 导出的 `speechTexts()` 列出页面会朗读的每一句(句子、逐词、对话、句型×填空、发音示例、数字 0–100、"Ton testen" 的 你好),用 macOS `say`(默认声音 Tingting)录音、`afconvert` 转成 AAC(.m4a,单声道 22.05 kHz 32 kbit/s,去掉 4 KB 的对齐填充)。片段按声音+文字缓存在 `~/Library/Caches/hanyu-audio/`,再跑只录新句子。声调示范(`toneTexts()`:四声卡片、声调对比、声调练习)另有一个放慢的版本,键名是 `tone:<文字>`:用 `say -r 30` 录,再不变调地拉长(WSOLA)到每个音节约 1 秒。
   包格式:4 字节大端头长度 + UTF-8 JSON 头 `{ format: 1, version, mime: "audio/mp4", voice, careful: { prefix: "tone:", … }, items: { "<文字>": [偏移, 长度] } }` + 所有片段;偏移从头之后算起,键排序,内容不变时字节完全相同。生成后同样在笔记仓库提交并推送 `.hanyu/audio.pack`(约 4 MB)。
   页面:登录后约 1 秒在后台下载录音包,存进浏览器的 IndexedDB(只存一份,带 `?have=` 检查更新;离线时用缓存;退出登录时删除)。设置面板("Anzeige und Sprechtempo einstellen")里的 **Ton testen** 会播放 你好,并显示用了录音还是语音合成、是否真的开始/结束,以及一行诊断信息(浏览器、语音、`Aufnahmen: N geladen / lädt / nicht verfügbar`),用户可以把这行读给你听。
+- **KI-Hilfe(DeepSeek 智能批改和句子讲解,可选)**:配置了 `DEEPSEEK_API_KEY` 时,`/hanyu/content` 回 `features: { ai: true }`,页面才显示 KI 功能;没配就完全不显示。
+  - 功能:① 卡片练习(德→中)里本地检查判为"差一点/错"时,请 KI 再看一遍:KI 认为意思对(`correct`)或换了说法但自然正确(`acceptable`,比如 哪里/哪儿)就把记录改成"Gewusst"(和"Ich wusste es trotzdem"同一路径,只算一次),并显示德语讲评和学习者句子的汉字+拼音;KI 认为错(`wrong`)就保留原记录,只显示讲评。本地判对时不调用 KI。② 每张句子卡片和翻过来的卡片上有 **Erklären** 按钮:德语讲解句子结构、语序、语法和用法(2–4 点)+ 最多 2 个变体例句;讲解缓存在浏览器 `localStorage` 的 `hanyu.ai.v1`(按句子 id + 内容版本,最多 60 条),重复点击和离线都不再花钱。
+  - 隐私:默认关闭,第一次要用时页面先问"KI-Hilfe aktivieren?",说明**句子和学习者输入会发给 DeepSeek(中国的服务商),不带名字**;设置面板里的 **KI-Hilfe** 开关随时可改。页面只发句子 id(和批改时的输入),提示词由 Worker 根据内容自己拼;不会把邀请 id、名字或会话发给 DeepSeek;Worker 不记录学习者输入。输入在提示词里放在单独的 JSON 字段 `learner_answer` 里,并明确告诉模型那只是待批改的答案、不是指令。KI 的输出在 Worker 里按固定格式校验、截断、去掉控制字符,页面只用纯文本显示;模型给的拼音要和汉字逐字对得上(音节数 = 汉字数,每个音节合法)才显示,否则只显示汉字;KI 内容都标注"KI-Erklärung – kann Fehler enthalten."。
+  - 调用方式:`POST https://api.deepseek.com/chat/completions`,模型默认 `deepseek-flash`(可用 `DEEPSEEK_MODEL` 换成 `deepseek-v4-pro`),关闭思考模式(`thinking: { type: "disabled" }`)、`temperature` 0.2、JSON 输出(`response_format: { type: "json_object" }`),`max_tokens` 批改 500 / 讲解 900,20 秒超时(页面等 25 秒),返回空内容时重试一次。错误不透传:DeepSeek 401(密钥错)/402(余额不足)→ 页面收到 503 `ai unavailable`(Worker 日志里有一行原因,比如 `deepseek: insufficient balance`),429 → 429,超时/5xx/非 JSON/被截断(`length`)/`content_filter`/格式不对 → 502 `ai failed`。页面遇到错误只显示一行"KI-Hilfe gerade nicht erreichbar."(429 时"Zu viele Anfragen – bitte kurz warten."),本地结果不变。
+  - 开通(只有你能做):在 DeepSeek 开放平台建 API key、充值,然后
+
+    ```bash
+    cd notes-service && npx wrangler@4 secret put DEEPSEEK_API_KEY
+    ```
+
+    再 `npx wrangler@4 deploy`(需要 wrangler ≥ 4.36,因为 `wrangler.toml` 里的 `[[ratelimits]]`)。关掉:`npx wrangler@4 secret delete DEEPSEEK_API_KEY`。密钥绝不写进 `wrangler.toml` 或仓库。
+  - 费用和限额:每次请求大约 450–700 个输入 token(提示词 + 句子,按真实内容粗算)和最多 500/900 个输出 token,具体价格看 DeepSeek 官网价格页。DeepSeek 是预付费的,余额用完只会让 KI 功能暂时不可用(402 → 503),不会额外扣费,所以建议只充小额。每位访客(按邀请 id,你自己按登录名)每分钟最多 12 次,批改和讲解合计:优先用 `wrangler.toml` 里的 Cloudflare rate limiting 绑定 `HANYU_AI_LIMITER`(近似计数,不用另建资源),没有绑定时(测试、老部署)用 Worker 内存里的同样限额。讲解在浏览器里缓存;本地判对的答案不调用 KI。
 - 换 `SESSION_SECRET` 会让**所有邀请链接**同时失效(笔记本会话也一样);只想全部下线笔记本会话时改 `SESSION_VERSION` 即可,邀请链接不受影响。
-- 上线不需要新密钥,也不用改 `wrangler.toml`:页面和笔记本在同一个来源(`twwinde.github.io`),已经在允许列表里;部署新版 Worker 即可。
+- 上线(不含 KI-Hilfe)不需要新密钥:页面和笔记本在同一个来源(`twwinde.github.io`),已经在允许列表里;部署新版 Worker 即可。
 
 ## 一次性部署(约 15 分钟)
 
@@ -140,7 +154,7 @@ cd notes-service && npm test
 cd notes-service && npm run dev
 ```
 
-`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。中文学习页在 `http://localhost:4000/chinesisch/`:启动时会打印三个地址(有效邀请、已撤销邀请、你自己登录),内容在本机有 `~/Documents/notes/.hanyu/src` 时从那里生成,否则用一个很小的内置示例。录音包 `~/Documents/notes/.hanyu/audio.pack` 存在时也一起放进假 GitHub(启动日志里有 `Hanyu audio:` 一行),否则页面用语音合成。
+`npm run dev` 会用内存里的假 GitHub 启动 Worker(8787 端口)和笔记页面(4000 端口),并打印一个已登录的地址。分享页在 `http://localhost:4000/notes/share/?s=<id>`。中文学习页在 `http://localhost:4000/chinesisch/`:启动时会打印三个地址(有效邀请、已撤销邀请、你自己登录),内容在本机有 `~/Documents/notes/.hanyu/src` 时从那里生成,否则用一个很小的内置示例。录音包 `~/Documents/notes/.hanyu/audio.pack` 存在时也一起放进假 GitHub(启动日志里有 `Hanyu audio:` 一行),否则页面用语音合成。KI-Hilfe 在本地由进程内的假 DeepSeek(`test/fake-deepseek.mjs`)回答,不联网、不需要密钥(启动日志里有 `Hanyu AI help: FAKED` 一行):输入里含 哪里 的答案判为 `acceptable`,其余判为 `wrong`;讲解是一段固定的示例。
 
 ## 配置项
 
@@ -154,6 +168,11 @@ cd notes-service && npm run dev
 | `SHARE_CACHE_SECONDS` | wrangler.toml(可选) | 分享内容的缓存秒数,默认 20;0 为不缓存 |
 | `HANYU_CACHE_SECONDS` / `HANYU_CONTENT_CACHE_SECONDS` | wrangler.toml(可选) | 邀请登记表 / 学习内容的缓存秒数,默认 20 / 120;0 为不缓存 |
 | `HANYU_AUDIO_CACHE_SECONDS` | wrangler.toml(可选) | 录音包在 Worker 里的缓存秒数,默认 600;0 为不缓存 |
+| `DEEPSEEK_MODEL` | wrangler.toml(可选) | KI-Hilfe 用的模型,默认 `deepseek-flash`(也可 `deepseek-v4-pro`) |
+| `DEEPSEEK_BASE_URL` | wrangler.toml(可选) | 默认 `https://api.deepseek.com`;测试和本地开发指向假服务 |
+| `HANYU_AI_TIMEOUT_MS` | wrangler.toml(可选) | 调 DeepSeek 的总超时,默认 20000 |
+| `HANYU_AI_LIMITER` | wrangler.toml `[[ratelimits]]` | KI 请求限额:每位访客每 60 秒 12 次 |
+| `DEEPSEEK_API_KEY` | secret(可选) | DeepSeek API key;不设则没有 KI-Hilfe |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | secret | OAuth App |
 | `GITHUB_TOKEN` | secret | 只对 `TWWinde/notes` 有 Contents 读写权限的细粒度令牌 |
 | `SESSION_SECRET` | secret | 会话签名密钥,≥32 字符 |
